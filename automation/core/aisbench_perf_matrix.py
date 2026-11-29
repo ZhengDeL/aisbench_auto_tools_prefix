@@ -1334,21 +1334,33 @@ class PeakSearcher:
                 return current, failure
         return current, None
 
-    def recover_stable(self, rejected):
-        """Try the adjacent lower point first; halve after repeated rejection.
+    def find_recovery_anchor(self, failing_concurrency):
+        half = max(self.case.floor_concurrency, failing_concurrency // 2)
+        # Keep the optional probe from contradicting a resumable confirmation.
+        return max(
+            (concurrency for (profile, concurrency), observations in self.cache.items()
+             if half < concurrency < failing_concurrency
+             and (profile, concurrency) == self.observation_key(concurrency)
+             and not self.confirmation_trials.get(concurrency)
+             and concurrency not in self.unstable_points
+             and observations and all(result.state == "PASS" for result in observations)),
+            default=None,
+        )
 
-        Every returned success has its own complete fresh PASS sequence. A
-        long failing region is not scanned one concurrency at a time: after
-        the adjacent attempt fails, halve toward the hard floor and let the
-        existing bisection refine a passing/failing bracket.
+    def recover_stable(self, rejected):
+        """Confirm the adjacent lower point, then rebuild the bracket if needed.
+
+        Try one fresh measurement at a nearby observed pass before halving.
+        Every returned success has its own complete fresh PASS sequence.
         """
         failure = rejected
         adjacent = True
+        tried_anchor = False
         floor = self.case.floor_concurrency
         self.recovery_reason = ("candidate concurrency " + str(rejected.concurrency)
                                 + " confirmation failed: " + rejected.reason
                                 + "; searching lower independently confirmed concurrency")
-        self.logger.warning("并发%s确认未通过；%s；原因=%s；下一步优先验证相邻低点，随后必要时半降/二分",
+        self.logger.warning("并发%s确认未通过；%s；原因=%s；下一步优先验证相邻低点，再尝试近端通过点或半降",
                             rejected.concurrency, self.measurement_text(rejected), rejected.reason,
                             extra=self.decision_fields("recovery_start",
                                 message="并发" + str(rejected.concurrency) + "确认未通过；下一步寻找更低稳定点",
@@ -1357,8 +1369,8 @@ class PeakSearcher:
                                 trial_id=rejected.trial_id, evaluation_file=rejected.evaluation_file))
         while failure.concurrency > floor:
             # The adjacent candidate deserves immediate full confirmation.
-            # After it fails, use single complete measurements for halving and
-            # bisection; only their final candidate spends the full fresh set.
+            # After it fails, rebuild the bracket with single measurements
+            # before spending the full fresh set on its candidate.
             if adjacent:
                 probe = failure.concurrency - 1
                 adjacent = False
@@ -1369,10 +1381,27 @@ class PeakSearcher:
                                      next_action="confirm_adjacent_lower"))
                 result = self.confirm(probe, "PASS")
             else:
-                self.logger.info("相邻点%s仍未稳定；向硬下限%s半降并二分，不线性遍历所有并发", failure.concurrency, floor,
-                                 extra=self.decision_fields("recovery_bisect", concurrency=failure.concurrency,
-                                     floor_concurrency=floor, next_action="half_then_bisect"))
-                success, failed = self.find_downward_success(failure)
+                success, failed = None, failure
+                if not tried_anchor:
+                    tried_anchor = True
+                    anchor = self.find_recovery_anchor(failure.concurrency)
+                    if anchor is not None:
+                        self.logger.info("稳定点恢复：并发%s下方曾通过点%s，先运行一轮新测量",
+                                         failure.concurrency, anchor,
+                                         extra=self.decision_fields("recovery_probe", known_fail=failure.concurrency,
+                                             next_concurrency=anchor, next_action="probe_recovery_anchor",
+                                             observation_source="fresh_measurement"))
+                        measurement = self.evaluate(anchor, fresh=True, allow_unstable=True)
+                        if measurement.state == "PASS":
+                            success = measurement
+                        elif measurement.state == "UNSTABLE":
+                            self.unstable_points.add(anchor)
+                            self.cache.pop(self.observation_key(anchor), None)
+                if success is None:
+                    self.logger.info("恢复边界：并发%s未通过确认，向硬下限%s半降并二分", failure.concurrency, floor,
+                                     extra=self.decision_fields("recovery_bisect", concurrency=failure.concurrency,
+                                         floor_concurrency=floor, next_action="half_then_bisect"))
+                    success, failed = self.find_downward_success(failure)
                 if success is None:
                     failure = failed
                     break
