@@ -5,7 +5,6 @@ import re
 import logging
 import subprocess
 from datetime import datetime
-from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
 from generate_dataset import *
@@ -31,14 +30,16 @@ def parse_arguments():
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
-    parser.add_argument("--strict_cold_cache", action="store_true",
-                        help="Verify cold Prefill cache counters through the managed benchmark entrypoint")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
     parser.add_argument("--length_mean", type=int, default=None, help="gaussian mean for variable length")
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
+    parser.add_argument("--reset_corpus", action='store_true', default=False,
+                        help="clear the corpus usage record (picked_ids.txt) before generating")
+    parser.add_argument("--reverse_dataset", action='store_true', default=False,
+                        help="generate a reversed-order dataset copy (block = prefix_num)")
     return parser.parse_args()
 
 def symlink_force(target, link_name):
@@ -53,7 +54,7 @@ def symlink_force(target, link_name):
             raise e
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
-                          length_mean=None, length_std=None, length_min=None, length_max=None, *, strict_cold_cache=False):
+                         length_mean=None, length_std=None, length_min=None, length_max=None):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
@@ -75,8 +76,7 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
         else:
             logging.info("  length_dist=fixed")
     else:
-        suffix = "-strict-cold" if strict_cold_cache else ""
-        dataset_name = f"GSM8K-in{input_len}-num{data_num}-{base_name}{suffix}.jsonl"
+        dataset_name = "GSM8K-in" + str(input_len) + "-num" + str(data_num) + "-" + base_name + ".jsonl"
         logging.info(f"dataset_name: {dataset_name}")
         dataset_jsonl_path = os.path.join(dataset_path, dataset_name)
         prefix_jsonl_path = ""
@@ -84,9 +84,8 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
         if not os.path.exists(dataset_jsonl_path):
             logging.warning(f"Dataset {dataset_name} is not exist. Start create dataset")
             # create_data(input_len, data_num, model_path, dataset_path)
-            prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(
-                model_path, input_len, data_num, dataset_path, 0, dp, 0, seed, prefix_num,
-                length_mean, length_std, length_min, length_max, unique_prompts=strict_cold_cache)
+            prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,0,dp,0,seed,prefix_num,
+                                                                                 length_mean, length_std, length_min, length_max)
             logging.info(f"Dataset {dataset_name} created.")
         else:
             logging.info(f"Dataset {dataset_name} exist.")
@@ -99,13 +98,41 @@ def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
         ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
     return ais_bench_cmd
 
-def generate_test_dataset(src_file, dst_dir):
+def write_reversed_dataset(src_file, block):
+    """按 block 行分块，第 1、3、5… 块整块逆序（首组即逆序），写出副本（只缓冲一块，不整包读入）"""
+    name = os.path.splitext(os.path.basename(src_file))[0] + ".reversed.jsonl"
+    try:
+        out = open(os.path.join(DATASET_PATH, name), "wb")
+    except OSError:
+        # 数据集目录不可写时回退到当前目录；仍不可写则直接抛出，不做顺序降级
+        out = open(os.path.join(os.getcwd(), name), "wb")
+        logging.warning(f"数据集目录 {DATASET_PATH} 不可写，副本改写到当前目录")
+    out_file = out.name
+    buf, block_index, n_rows = [], 0, 0
+    with open(src_file, "rb") as src, out:
+        for raw in src:
+            if not raw.strip():
+                continue
+            buf.append(raw)
+            n_rows += 1
+            if len(buf) == block:
+                out.writelines(buf if block_index % 2 else reversed(buf))
+                buf, block_index = [], block_index + 1
+        if buf:
+            out.writelines(buf if block_index % 2 else reversed(buf))
+    logging.info(f"[逆序数据集] {src_file} -> {out_file} ({n_rows} 行, 块大小={block})")
+    return out_file
+
+
+def generate_test_dataset(src_file, dst_dir, reverse_dataset=False, block_size=1):
     dst_file = os.path.join(dst_dir, "test.jsonl")
     logging.info(f"src_file: {src_file}")
+    if reverse_dataset:
+        src_file = write_reversed_dataset(src_file, block_size)
     logging.info(f"dst_file: {dst_file}")
     # 使用软连接
     symlink_force(src_file, dst_file)
-    return
+    return dst_file
 
 def save_result(request_rate, npu_num, repeat_rate):
     aisbench_log_dir = "aisbench.log"
@@ -114,13 +141,12 @@ def save_result(request_rate, npu_num, repeat_rate):
     save_log(aisbench_log_dir, log_dir)
     save_csv(ans, filename)
 
-def modify_aisbench_api(concurrency, output_len, request_rate_param=None, *, cache_salt=None):
+def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
     if request_rate_param is None:
         request_rate_param = request_rate
     file_default = open("default_api.py", 'r+')
     file_temp = open("temp_api.py", 'w+')
     logging.info("Api config file:")
-    salt_written = False
     for ss in file_default.readlines():
         tt = re.sub("model_path_for_replace", MODEL_PATH, ss)
         tt = re.sub("model_name_for_replace", MODEL_NAME, tt)
@@ -140,15 +166,10 @@ def modify_aisbench_api(concurrency, output_len, request_rate_param=None, *, cac
         if enable_think:
             generation_kwargs = generation_kwargs + ",\n\t\t\tchat_template_kwargs={\"enable_thinking\": True}"
         tt = re.sub("generation_kwargs_for_replace", generation_kwargs.expandtabs(4), tt)
-        if cache_salt and "generation_kwargs=dict(" in tt:
-            tt = tt.replace("generation_kwargs=dict(", f"generation_kwargs=dict(cache_salt={cache_salt!r}, ", 1)
-            salt_written = True
         print(tt, end='')
         file_temp.write(tt)
     file_default.close()
     file_temp.close()
-    if cache_salt and not salt_written:
-        raise ValueError("strict cold cache could not set cache_salt in the generation template")
     symlink_force(
         os.path.join(os.getcwd(), "temp_api.py"),
         os.path.join(WORK_PATH, "ais_bench/benchmark/configs/models/vllm_api/vllm_api_chat_temp.py")
@@ -314,8 +335,6 @@ def setup_logging():
 
 if __name__ == '__main__':
     args = parse_arguments()
-    if args.strict_cold_cache and not globals().get("_STRICT_COLD_CACHE_MANAGED"):
-        raise ValueError("strict cold cache requires the managed benchmark entrypoint (run_benchmark.sh)")
     input_len = args.input_len
     output_len = args.output_len
     data_num = args.data_num
@@ -337,6 +356,11 @@ if __name__ == '__main__':
     length_std = args.length_std
     length_min = args.length_min
     length_max = args.length_max
+    reset_corpus = args.reset_corpus
+    reverse_dataset = args.reverse_dataset
+    # 逆序分块：正常情况请求集按 prefix_num 循环；repeat_rate=100% 时请求集直接
+    # 循环含 dp 副本的 prefix_dataset，周期变成 dp*prefix_num，块大小必须跟着变
+    reverse_block = dp * prefix_num if repeat_rate >= 1 else prefix_num
 
     # 初始化日志文件：清空 aisbench.log（新运行覆盖），aisbench_all.log 添加分隔符（续写）
     with open("aisbench.log", "w", encoding="utf-8") as f:
@@ -350,6 +374,14 @@ if __name__ == '__main__':
     setup_logging()
     logging.info("aisbench.log has been cleared for this run.")
     logging.info("aisbench_all.log separator added for this run.")
+
+    # 清理语料池使用记录（只删 picked_ids.txt，不动已生成的数据集）
+    if reset_corpus:
+        if os.path.exists("./picked_ids.txt"):
+            os.remove("./picked_ids.txt")
+            logging.info("语料池使用记录已清理: ./picked_ids.txt")
+        else:
+            logging.info("语料池使用记录不存在，无需清理")
 
     # 变长参数校验
     if (length_mean is None) ^ (length_std is None):
@@ -397,13 +429,9 @@ if __name__ == '__main__':
         api_test_type = "VLLMCustomAPIChatStream"
         api_test_abbr = "vllm-api-stream-chat"
 
-    if args.strict_cold_cache and (dataset_type != "normal" or repeat_rate != 0 or prefix_test
-                                  or test_accuracy or dataset_path_input != "none"):
-        raise ValueError("strict cold cache requires generated normal performance data with a zero prefix ratio")
     if dataset_path_input == "none":
-        src_file_prefix, src_file_data = create_gsm8k_dataset(
-            dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-            length_mean, length_std, length_min, length_max, strict_cold_cache=args.strict_cold_cache)
+        src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
+                                                              length_mean, length_std, length_min, length_max)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):
@@ -464,7 +492,9 @@ if __name__ == '__main__':
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
             
             modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir)
+            dst_file = generate_test_dataset(src_file_data, dst_dir,
+                                             reverse_dataset=reverse_dataset,
+                                             block_size=reverse_block)
             # 执行测试命令
             subprocess.run(ais_bench_cmd, shell=True, check=True)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
@@ -476,24 +506,24 @@ if __name__ == '__main__':
         else:
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir)
+            dst_file = generate_test_dataset(src_file_data, dst_dir,
+                                             reverse_dataset=reverse_dataset,
+                                             block_size=reverse_block)
             subprocess.run(ais_bench_cmd, shell=True, check=True)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
         logging.info(f"[开始] 全量数据集测试")
-        if not args.strict_cold_cache:
-            modify_aisbench_api(concurrency, str(output_len))
-        dst_file = generate_test_dataset(src_file_data, dst_dir)
-        for test_time in range(max(1, test_times)):
-            if test_times > 1:
+        modify_aisbench_api(concurrency,str(output_len))
+        dst_file = generate_test_dataset(src_file_data, dst_dir,
+                                         reverse_dataset=reverse_dataset,
+                                         block_size=reverse_block)
+        if test_times > 1:
+            for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-            if args.strict_cold_cache:
-                modify_aisbench_api(concurrency, str(output_len), cache_salt=uuid4().hex)
-                before = get_pod_metrics_info(POD_INFO)
+                subprocess.run(ais_bench_cmd, shell=True, check=True)
+        else:
             subprocess.run(ais_bench_cmd, shell=True, check=True)
-            if args.strict_cold_cache:
-                cal_prefix_hit_info(*before, *get_pod_metrics_info(POD_INFO))
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
