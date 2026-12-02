@@ -13,7 +13,8 @@ from typing import Dict, List, Optional, Tuple
 from aisbench_artifact_archive import sanitize_archive_name, path_is_relative_to
 from aisbench_result_adapter import (read_last_result, validate_summary_row, load_scope_index,
                                     normalize_scope_row, scope_counts, ROW_STATES, SUCCESS_STATES,
-                                    PEAK_FINAL_STATES, CANONICAL_COLUMNS, PERFORMANCE_COLUMNS)
+                                    PEAK_FINAL_STATES, CANONICAL_COLUMNS, PERFORMANCE_COLUMNS,
+                                    validate_stable_scope)
 
 
 CSV_COLUMNS = [
@@ -323,12 +324,16 @@ def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir:
                 raise ValueError("scope request counters do not reconcile")
             if row['status'] in SUCCESS_STATES and counts['success'] <= 0:
                 raise ValueError('successful measurement contains no successful requests')
-            if scope.get('planned_verified', (scope.get('counts') or {}).get('planned_verified', False)) and counts['planned'] != counts['total']:
-                raise ValueError("scope did not complete planned logical requests")
             original_scope = dict(scope)
             original_file = original_scope.get('source_csv') or original_scope.get('result_csv')
             if original_file:
                 original_scope['source_csv'] = str(resolve(original_file))
+            completed = counts['total']
+            if scope.get('measurement_stage') == 'stable':
+                full = validate_stable_scope(original_scope, host_output_dir)
+                completed = full['total']
+            if scope.get('planned_verified', (scope.get('counts') or {}).get('planned_verified', False)) and counts['planned'] != completed:
+                raise ValueError("scope did not complete planned logical requests")
             original_row = normalize_scope_row(original_scope, host_output_dir)
             if not values_equal(original_row.get('total_req'), counts['total']):
                 raise ValueError('scope CSV and terminal request counters differ')

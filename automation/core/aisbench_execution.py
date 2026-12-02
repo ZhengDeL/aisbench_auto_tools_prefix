@@ -9,8 +9,11 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
+from concurrent.futures import Future
+from decimal import Decimal, InvalidOperation
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -27,7 +30,8 @@ import types
 import uuid
 from urllib.parse import urlsplit
 
-from aisbench_result_adapter import read_last_result, read_accuracy_scope
+from aisbench_result_adapter import (read_last_result, read_accuracy_scope,
+                                     read_stage_result, validate_stable_scope)
 _ACTIVE_PROCESSES = []
 _CONSOLE_FAILURES = {}
 
@@ -164,19 +168,31 @@ def atomic_json(path, value):
     os.replace(temporary, path)
 
 
-def request_count(text, label):
-    return request_count_lines(text.splitlines(), label)
+def request_count(text, label, stage="total"):
+    return request_count_lines(text.splitlines(), label, stage)
 
 
-def request_count_lines(lines, label):
+def request_count_lines(lines, label, stage="total"):
+    """Read one named stage; never let another stage replace its counters."""
+    if stage not in ("total", "stable"):
+        raise ValueError("request counter stage must be total or stable")
     value = None
     for line in lines:
         plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
         match = re.search(r"\b" + re.escape(label) + r"\b(.*)", plain)
         if not match:
             continue
+        tail = match.group(1)
+        stage_cell = re.match(r"\s*[|│]\s*([^|│]+?)\s*[|│]", tail)
+        if stage_cell and not re.fullmatch(r"[+\-]?\d[\d,]*(?:\.\d+)?", stage_cell.group(1).strip()):
+            if stage_cell.group(1).strip() != stage:
+                continue
+            tail = tail[stage_cell.end():]
+        elif stage != "total":
+            # Legacy unqualified counters describe the full run, not stable.
+            continue
         value = None
-        token = re.fullmatch(r"\s*(?:[|│]\s*(?:total\s*[|│]\s*)?|[:=]\s*)?([+\-]?\d[\d,]*(?:\.\d+)?)\s*(?:[|│].*)?", match.group(1))
+        token = re.fullmatch(r"\s*(?:[|│]\s*|[:=]\s*)?([+\-]?\d[\d,]*(?:\.\d+)?)\s*(?:[|│].*)?", tail)
         if token:
             raw = token.group(1)
             if "," in raw and not re.fullmatch(r"[+\-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw):
@@ -191,9 +207,36 @@ def request_count_lines(lines, label):
     return value
 
 
-def request_count_file(path, label):
+def request_count_file(path, label, stage="total"):
     with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
-        return request_count_lines(handle, label)
+        return request_count_lines(handle, label, stage)
+
+
+def measurement_command(command, phase, accuracy=False):
+    """Select the actual summarizer without rewriting the native source.
+
+    Prefix preparation sends too few requests to define a stable interval. It
+    remains a complete-run preparation scope; only main scopes use stable.
+    The caller retains both original and effective commands as evidence.
+    """
+    flags = re.findall(r"(?<!\S)--summarizer(?==|\s|$)", command)
+    matches = list(re.finditer(r"(?<!\S)--summarizer(?:=|\s+)(?P<quote>['\"]?)(?P<value>[A-Za-z0-9_-]+)(?P=quote)(?=\s|$)", command))
+    if len(flags) != len(matches):
+        raise ValueError("benchmark command has an unrecognized summarizer argument")
+    if len(matches) > 1:
+        raise ValueError("benchmark command has multiple summarizers")
+    requested = matches[0].group("value") if matches else "default_perf"
+    if not accuracy and requested not in ("default_perf", "stable_stage"):
+        raise ValueError("unsupported benchmark summarizer: " + requested)
+    actual, reason = requested, ""
+    if phase == "prefix" and requested == "stable_stage" and not accuracy:
+        match = matches[0]
+        command = command[:match.start("value")] + "default_perf" + command[match.end("value"):]
+        actual = "default_perf"
+        reason = "prefix preparation uses complete-run statistics; stable stage applies to main scopes only"
+    return command, dict(summarizer=actual, requested_summarizer=requested,
+                         measurement_stage="stable" if actual == "stable_stage" and not accuracy else "total",
+                         summarizer_reason=reason)
 
 
 class StreamingLogReader:
@@ -400,6 +443,19 @@ def configure_dataset_profile(native_root, evidence_dir, arguments, source_root)
     if external != "none":
         profile = dict(schema_version=1, mode="external_dataset", fingerprint=None,
                        dataset=str(Path(external).resolve()), cache_applied=False)
+        if "--reverse_dataset" in arguments:
+            # The native reverse option creates a derived file even when the
+            # input itself is external. Keep that new output in this trial.
+            directory = (evidence_dir / "reordered_dataset").resolve()
+            if (directory == source_root or source_root in directory.parents
+                    or directory == native_root or native_root in directory.parents):
+                raise ValueError("reordered dataset output must stay outside native source")
+            directory.mkdir()
+            with (native_root / "config.py").open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n# Runtime-only derived dataset directory.\nDATASET_PATH = "
+                             + json.dumps(str(directory), ensure_ascii=False) + "\n")
+            config.DATASET_PATH = str(directory)
+            profile["reordered_output_directory"] = str(directory)
         atomic_json(evidence_dir / "dataset_profile.json", profile)
         return profile
     integers = {"input_len": 3500, "data_num": 8192, "seed": 1, "dp": 1, "prefix_num": 1}
@@ -407,6 +463,9 @@ def configure_dataset_profile(native_root, evidence_dir, arguments, source_root)
     parameters["dataset_type"] = option(arguments, "--dataset_type", "normal")
     if "--strict_cold_cache" in arguments:
         parameters["strict_cold_cache"] = True
+        # A strict-cold trial must not reuse a previous trial's prompt file.
+        # Per-round request salts below separately isolate repeated rounds.
+        parameters["strict_cold_namespace"] = uuid.uuid4().hex
     ratio = str(option(arguments, "--repeat_rate", "0")).strip()
     parameters["repeat_rate"] = float(ratio[:-1]) / 100 if ratio.endswith("%") else float(ratio)
     for key in ("length_mean", "length_min", "length_max"):
@@ -616,6 +675,9 @@ def classify_scope(scope, failed_limit, test_type):
                      + str(failed["return_code"]) + "; " + detail["message"]
                      + "; evidence=" + detail["file"] + ":" + str(detail["line"]))
         return scope
+    if scope.get("parse_error"):
+        scope.update(state="INVALID", reason="original measurement parsing failed: " + str(scope["parse_error"]))
+        return scope
     if scope.get("accuracy"):
         try:
             scope["accuracy_evaluation"] = read_accuracy_scope(scope)
@@ -629,6 +691,29 @@ def classify_scope(scope, failed_limit, test_type):
         scope["raw_row"] = row
     except (OSError, ValueError, csv.Error) as error:
         scope.update(state="INVALID", reason=str(error))
+        return scope
+    stage = scope.get("measurement_stage", "total")
+    if stage == "stable":
+        try:
+            # Re-read the official stage artifacts and full request details.
+            # A stable subset is never evidence that the complete run finished.
+            validate_stable_scope(scope)
+            full = scope["full_counts"]
+            if full["success"] == 0:
+                scope.update(state="REQUEST_ERROR", reason="full run Success Requests=0")
+            elif full["failed"] > failed_limit:
+                scope.update(state="REQUEST_ERROR", reason="full run Failed Requests exceeds allowed count")
+            elif not scope.get("planned_verified"):
+                scope.update(state="INVALID", reason="stable measurement requires a verified complete input dataset")
+            elif full["total"] != int(scope["planned_requests"]):
+                scope.update(state="INVALID", reason="full run completed requests differ from the actual input dataset row count")
+            else:
+                scope.update(state="PASS", reason="valid stable subset and independently verified complete-run request counts")
+        except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+            scope.update(state="INVALID", reason="stable measurement evidence invalid: " + str(error))
+        return scope
+    if stage != "total":
+        scope.update(state="INVALID", reason="unknown measurement stage: " + str(stage))
         return scope
     success, failed = scope.get("success_requests"), scope.get("failed_requests")
     if success is None or failed is None:
@@ -659,11 +744,16 @@ class _CacheMetricsCapture:
     """
 
     counter_names = ('normal_queries', 'external_queries', 'normal_hits', 'external_hits')
+    metric_names = frozenset('vllm:' + prefix + 'prefix_cache_' + kind + '_total'
+                             for prefix in ('', 'external_') for kind in ('queries', 'hits'))
+    metric_line = re.compile(r'^([^{}\s]+)\{(.*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
+    metric_label = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\n"])*)"\s*(?:,|$)')
 
     def __init__(self, namespace, evidence_dir, scopes=None):
         self.path = Path(evidence_dir) / 'cache_metrics.json'
         self.original_snapshot = namespace['get_pod_metrics_info']
         self.original_calculate = namespace['cal_prefix_hit_info']
+        self.model_name = namespace.get('MODEL_NAME', '')
         self.scopes = scopes if scopes is not None else []
         pods = namespace.get('POD_INFO') or []
         valid = isinstance(pods, (list, tuple)) and all(isinstance(pod, str) and pod.strip() for pod in pods)
@@ -673,7 +763,9 @@ class _CacheMetricsCapture:
         self.probe_module = None
         self.original_fetch = None
         self.probe_lock = threading.Lock()
+        self.snapshot_fetches = None
         self.report = dict(schema_version=1, configured=bool(pods), endpoints=self.endpoints,
+                           model_name=self.model_name,
                            state='configured' if pods else 'not_configured',
                            reason='awaiting cache counter snapshots' if pods else 'POD_INFO is empty; optional cache metrics are disabled',
                            snapshots=[], measurements=[], probes=[], undefined_rates=[],
@@ -694,6 +786,70 @@ class _CacheMetricsCapture:
             return repr(value)
         return value
 
+    @classmethod
+    def counter_lines(cls, text):
+        """Keep original cache samples, including other models, for diagnosis."""
+        lines = []
+        for line in text.splitlines():
+            name = line.lstrip().split('{', 1)[0].split(None, 1)
+            if name and name[0] in cls.metric_names:
+                lines.append(line)
+        return lines
+
+    @classmethod
+    def model_counter_text(cls, text, model_name):
+        """Select one model before native engine-only dictionaries can collide.
+
+        Native counter parsing is retained. Its input contains only unambiguous
+        target-model samples, without optional timestamps which the native
+        last-token parser otherwise mistakes for counter values.
+        """
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError('cache metrics require an explicit target MODEL_NAME')
+        selected, series = [], set()
+        for line in cls.counter_lines(text):
+            match = cls.metric_line.fullmatch(line.strip())
+            if not match:
+                raise ValueError('cache metrics contain a malformed counter sample')
+            name, raw_labels, raw_value = match.groups()
+            labels, offset = {}, 0
+            while raw_labels[offset:].strip():
+                label = cls.metric_label.match(raw_labels, offset)
+                if not label:
+                    raise ValueError('cache metrics contain malformed labels')
+                key, value = label.groups()
+                if key in labels:
+                    raise ValueError('cache metrics contain duplicate labels')
+                labels[key] = re.sub(r'\\([\\n"])', lambda item: '\n' if item[1] == 'n' else item[1], value)
+                offset = label.end()
+            if 'model_name' not in labels:
+                raise ValueError('cache counter sample lacks model identity')
+            if labels['model_name'] != model_name:
+                continue
+            if not re.fullmatch(r'[0-9]+', labels.get('engine', '')):
+                raise ValueError('target-model cache counter lacks a valid engine rank')
+            identity = (name, int(labels['engine']))
+            if identity in series:
+                raise ValueError('cache metrics repeat a target-model/rank counter')
+            try:
+                exact = Decimal(raw_value)
+                number = float(exact)
+            except (InvalidOperation, ValueError, OverflowError):
+                raise ValueError('target-model cache counter is not numeric') from None
+            if (not exact.is_finite() or not math.isfinite(number) or exact < 0
+                    or exact != exact.to_integral_value()):
+                raise ValueError('target-model cache counters must be finite nonnegative integers')
+            if Decimal.from_float(number) != exact:
+                raise ValueError('target-model cache counter loses precision in the native float parser')
+            series.add(identity)
+            # Native searches engine="..." as a substring. Project only the
+            # validated identity labels so other_engine cannot replace engine.
+            selected.append(name + '{engine="' + str(identity[1]) + '",model_name='
+                            + json.dumps(model_name, ensure_ascii=False) + '} ' + raw_value)
+        if {name for name, _ in series} != cls.metric_names:
+            raise ValueError('cache metrics lack all four target-model counter families')
+        return '\n'.join(selected) + '\n', len(series)
+
     def observe_probes(self):
         # The native collector swallows HTTP errors after logging them. Observe
         # its fetch boundary so the optional evidence also retains the cause.
@@ -704,11 +860,42 @@ class _CacheMetricsCapture:
         self.probe_module, self.original_fetch = module, original
 
         def fetch(ip, port):
+            endpoint = str(ip) + ':' + str(port)
             probe = dict(snapshot_id='snapshot_%03d' % (len(self.raw_snapshots) + 1),
-                         endpoint=str(ip) + ':' + str(port), state='complete', reason='')
+                         endpoint=endpoint, state='complete', reason='',
+                         model_name=self.model_name, selection_state='unavailable')
+            owner, response = True, None
+            with self.probe_lock:
+                # Native calls queries and hits separately. Bind both to one
+                # response inside this snapshot, never across measurement ends.
+                if self.snapshot_fetches is not None:
+                    owner = endpoint not in self.snapshot_fetches
+                    if owner:
+                        self.snapshot_fetches[endpoint] = Future()
+                    response = self.snapshot_fetches[endpoint]
+                    probe.update(response_id=probe['snapshot_id'] + '/' + endpoint,
+                                 response_reused=not owner)
             try:
-                return original(ip, port)
+                if not owner:
+                    selected = response.result()
+                    probe.update(selection_state='verified')
+                    return selected
+                text = original(ip, port)
+                if not isinstance(text, str):
+                    raise ValueError('native cache metrics response is not text')
+                raw = text.encode('utf-8')
+                probe.update(raw_body_bytes=len(raw), raw_body_sha256=hashlib.sha256(raw).hexdigest(),
+                             raw_body_basis='native response text encoded as UTF-8',
+                             raw_counter_lines=self.counter_lines(text))
+                selected, count = self.model_counter_text(text, self.model_name)
+                probe.update(selection_state='verified', selected_series=count,
+                             selected_body_sha256=hashlib.sha256(selected.encode('utf-8')).hexdigest())
+                if response is not None:
+                    response.set_result(selected)
+                return selected
             except Exception as error:
+                if owner and response is not None:
+                    response.set_exception(error)
                 probe.update(state='unavailable', reason=type(error).__name__ + ': ' + str(error),
                              http_status=getattr(getattr(error, 'response', None), 'status_code', None))
                 raise  # Preserve the native collector's real error log.
@@ -726,7 +913,15 @@ class _CacheMetricsCapture:
         try:
             if self.configuration_error or list(pods) != self.endpoints:
                 raise ValueError(self.configuration_error or 'native metrics endpoints differ from POD_INFO')
-            counters = self.original_snapshot(pods)
+            with self.probe_lock:
+                if self.snapshot_fetches is not None:
+                    raise ValueError('overlapping native cache snapshots are not supported')
+                self.snapshot_fetches = {}
+            try:
+                counters = self.original_snapshot(pods)
+            finally:
+                with self.probe_lock:
+                    self.snapshot_fetches = None
             if not isinstance(counters, (tuple, list)) or len(counters) != 4:
                 raise ValueError('native cache snapshot must contain four counter dictionaries')
             if any(not isinstance(item, dict) or set(item) != set(self.endpoints) for item in counters):
@@ -842,6 +1037,124 @@ class _CacheMetricsCapture:
         self.save()
 
 
+def validate_strict_cold_arguments(arguments):
+    ratio = str(option(arguments, "--repeat_rate", "0")).strip()
+    repeat_rate = float(ratio[:-1]) / 100 if ratio.endswith("%") else float(ratio)
+    if (option(arguments, "--dataset_type", "normal") != "normal" or repeat_rate != 0
+            or "--prefix_test" in arguments or "--test_accuracy" in arguments
+            or option(arguments, "--dataset", "none") != "none"):
+        raise ValueError("strict cold cache requires generated normal performance data with a zero prefix ratio")
+
+
+class _StrictColdCacheHooks:
+    """Retain managed cold-cache behavior outside the unmodified native tree.
+
+    Only newly generated private datasets and generated API configuration are
+    changed. Source modules stay untouched. A fresh salt is written before each
+    benchmark call, and actual Prefill counters still decide cold-cache status.
+    """
+
+    def __init__(self, namespace, controller):
+        self.namespace, self.controller = namespace, controller
+        self.original_create = namespace['create_gsm8k_dataset']
+        self.last_salt = None
+        self.before = None
+        self.dataset = None
+
+    @staticmethod
+    def unique_prompt(tokenizer, text, index):
+        original = tokenizer.encode(text, add_special_tokens=False)
+        marker = "#%08x\n" % index
+        prefix = tokenizer.encode(marker, add_special_tokens=False)
+        target = len(original)
+        if not prefix or len(prefix) >= target:
+            raise ValueError("strict cold cache input is too short for a unique prompt prefix")
+        tokens = prefix + original[:target - len(prefix)]
+        for _ in range(4):
+            result = tokenizer.decode(tokens, skip_special_tokens=True)
+            encoded = tokenizer.encode(result, add_special_tokens=False)
+            if len(encoded) == target and result.startswith(marker):
+                return result
+            if not result.startswith(marker) or not encoded:
+                break
+            tokens = (encoded + original * ((target // len(original)) + 1))[:target]
+        raise ValueError("strict cold cache dataset did not preserve its unique prefix and token budget")
+
+    def create_dataset(self, *args, **kwargs):
+        parameters = inspect.signature(self.original_create).bind(*args, **kwargs).arguments
+        prefix_path, dataset_path = self.original_create(*args, **kwargs)
+        source = Path(dataset_path)
+        directory = Path(self.namespace['DATASET_PATH']).resolve()
+        if (source.is_symlink() or source.resolve().parent != directory or not source.is_file()
+                or prefix_path or parameters.get('dataset_type') != 'normal'):
+            raise ValueError("strict cold cache needs a newly generated normal dataset in its private profile")
+        tokenizer = self.namespace['AutoTokenizer'].from_pretrained(parameters['model_path'])
+        before = file_digest(source)
+        temporary = source.with_name(source.name + '.cold-' + uuid.uuid4().hex + '.tmp')
+        count = 0
+        with source.open('r', encoding='utf-8') as original, temporary.open('x', encoding='utf-8', newline='\n') as output:
+            for raw in original:
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                if not isinstance(row, dict) or not isinstance(row.get('question'), str):
+                    raise ValueError("strict cold cache dataset row lacks a question")
+                row['question'] = self.unique_prompt(tokenizer, row['question'], count)
+                output.write(json.dumps(row, ensure_ascii=False) + '\n')
+                count += 1
+            output.flush()
+            os.fsync(output.fileno())
+        if count != int(parameters['data_num']) or count < 1:
+            raise ValueError("strict cold cache dataset is incomplete")
+        os.replace(temporary, source)
+        self.dataset = dict(state='ready', path=str(source), rows=count,
+                            original_sha256=before, sha256=file_digest(source),
+                            unique_prefix='per-row hexadecimal identity before sampled text',
+                            token_budget='preserved from each native-generated row')
+        self.controller.report['strict_cold_dataset'] = self.dataset
+        self.controller.save()
+        return prefix_path, dataset_path
+
+    def start_round(self, scope):
+        if not self.dataset or self.dataset.get('state') != 'ready':
+            raise ValueError("strict cold cache dataset was not independently prepared")
+        path = Path('temp_api.py')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("strict cold cache generated API config is missing or linked")
+        source = path.read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        candidates = [node.value for node in ast.walk(tree)
+                      if isinstance(node, ast.keyword) and node.arg == 'generation_kwargs']
+        if (len(candidates) != 1 or not isinstance(candidates[0], ast.Call)
+                or not isinstance(candidates[0].func, ast.Name) or candidates[0].func.id != 'dict'
+                or candidates[0].args or source.count('generation_kwargs=dict(') != 1):
+            raise ValueError("strict cold cache cannot identify the generation_kwargs dictionary")
+        keywords = [node for node in candidates[0].keywords if node.arg == 'cache_salt']
+        salt = uuid.uuid4().hex
+        before = file_digest(path)
+        if keywords:
+            if (len(keywords) != 1 or self.last_salt is None
+                    or ast.literal_eval(keywords[0].value) != self.last_salt):
+                raise ValueError("strict cold cache found an unowned cache_salt")
+            old = 'cache_salt=' + repr(self.last_salt)
+            if source.count(old) != 1:
+                raise ValueError("strict cold cache salt spelling changed unexpectedly")
+            source = source.replace(old, 'cache_salt=' + repr(salt), 1)
+        else:
+            source = source.replace('generation_kwargs=dict(', 'generation_kwargs=dict(cache_salt=' + repr(salt) + ', ', 1)
+        path.write_text(source, encoding='utf-8')
+        self.last_salt = salt
+        scope['strict_cold_request'] = dict(cache_salt=salt, generated_api_file=str(path.resolve()),
+                                           original_sha256=before, sha256=file_digest(path),
+                                           dataset_sha256=self.dataset['sha256'])
+        self.before = self.controller.snapshot(self.controller.endpoints)
+
+    def finish_round(self):
+        after = self.controller.snapshot(self.controller.endpoints)
+        self.controller.calculate(*self.before, *after)
+        self.before = None
+
+
 def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
     """Bind optional-metrics hooks before the known native main guard runs.
 
@@ -867,13 +1180,16 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
     namespace = module.__dict__
     namespace.update(__file__=str(path), __package__='', __cached__=None, __spec__=None)
     previous_main = sys.modules.get('__main__')
+    original_argv = list(sys.argv)
+    strict_cold = "--strict_cold_cache" in original_argv
     controller = None
     native_completed = False
     sys.modules['__main__'] = module
     try:
         exec(compile(tree, str(path), 'exec'), namespace)
         controller = _CacheMetricsCapture(namespace, evidence_dir, scopes)
-        if "--strict_cold_cache" in sys.argv:
+        if strict_cold:
+            validate_strict_cold_arguments(original_argv[1:])
             prefill_url = namespace.get("PREFILL_RANK_WARMUP_URL", "").strip()
             endpoints = controller.endpoints
             prefill = urlsplit(prefill_url).netloc if prefill_url else (endpoints[0] if len(endpoints) == 1 else "")
@@ -881,6 +1197,11 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
                 raise ValueError("strict cold cache needs a Prefill metrics endpoint in POD_INFO")
             controller.report["strict_cold_prefill_endpoint"] = prefill
             namespace["_STRICT_COLD_CACHE_MANAGED"] = True
+            hooks = _StrictColdCacheHooks(namespace, controller)
+            namespace['create_gsm8k_dataset'] = hooks.create_dataset
+            namespace['_AUTOMATION_STRICT_COLD_HOOKS'] = hooks
+            # This option belongs to automation, not to the upstream parser.
+            sys.argv = [token for token in original_argv if token != '--strict_cold_cache']
         namespace['get_pod_metrics_info'] = controller.snapshot
         namespace['cal_prefix_hit_info'] = controller.calculate
         warmup_url = namespace.get('PREFILL_RANK_WARMUP_URL', '')
@@ -889,8 +1210,8 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
 
             native_prepare = namespace['generate_test_dataset']
 
-            def prepare_dataset(src_file, dst_dir):
-                prepared = native_prepare(src_file, dst_dir)
+            def prepare_dataset(src_file, dst_dir, *args, **kwargs):
+                prepared = native_prepare(src_file, dst_dir, *args, **kwargs)
                 if 'prefill_rank_warmup' in controller.report or namespace.get('test_accuracy'):
                     return prepared
                 try:
@@ -900,7 +1221,10 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
                         enable_thinking=namespace.get('enable_think', False),
                     )
                 except Exception as error:
-                    controller.report['prefill_rank_warmup'] = {'state': 'failed', 'reason': str(error)}
+                    evidence = getattr(error, 'warmup_evidence', {})
+                    controller.report['prefill_rank_warmup'] = (
+                        dict(evidence) if isinstance(evidence, dict) and evidence
+                        else {'state': 'failed', 'reason': str(error)})
                     controller.save()
                     raise
                 controller.report['prefill_rank_warmup'] = warmup
@@ -918,6 +1242,7 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
             if controller is not None:
                 controller.finish(native_completed)
         finally:
+            sys.argv = original_argv
             if previous_main is None:
                 sys.modules.pop('__main__', None)
             else:
@@ -927,6 +1252,8 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
 
 def _child(native_root, evidence_dir, arguments, native_script, source_root=None):
     native_root, evidence_dir = Path(native_root).resolve(), Path(evidence_dir).resolve()
+    if "--strict_cold_cache" in arguments:
+        validate_strict_cold_arguments(arguments)
     os.chdir(native_root)
     sys.path.insert(0, str(native_root))
     sys.dont_write_bytecode = True
@@ -958,11 +1285,15 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
         artifacts = root / "artifacts"
         artifacts.mkdir()
         phase = "prefix" if is_prefix and index == 1 else "main"
+        original_command = command
+        command, measurement_profile = measurement_command(command, phase, accuracy)
         scope = dict(scope_id=scope_id, phase=phase, state="running", reason="", return_code=None,
                      raw_row={}, result_csv=str(root / "aisbench_result.csv"),
                      stdout_log=str(root / "stdout.raw.log"), stderr_log=str(root / "stderr.raw.log"),
                      artifact_dir=str(root / "artifacts"), accuracy=accuracy,
+                     test_type=option(arguments, "--test_type", "stream"), test_accuracy=accuracy,
                      started_at=time.time())
+        scope.update(measurement_profile)
         scope["dataset_profile"] = {key: dataset_profile.get(key) for key in ("mode", "fingerprint", "directory")}
         scope["generation_template"] = {key: generation_template.get(key) for key in
                                         ("state", "action", "original_sha256", "patched_sha256", "evidence_file")}
@@ -991,7 +1322,6 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
         console_message("AISBENCH_SCOPE_START " + json.dumps({"scope_id": scope_id, "phase": phase}))
         atomic_json(evidence_dir / "scopes.json", scopes)
         # Bash pipefail repairs shell pipeline status at runtime; no native file changes.
-        original_command = command
         command, split_streams = split_native_pipeline(command)
         scope.update(instrumentation_version="native-scope-v1",
                      stream_profile="upstream-tee-split-v1" if split_streams else "original-command-v1",
@@ -1001,12 +1331,21 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
             executable = "/bin/bash"
         else:
             executable = keywords.get("executable")
+        cold_hooks = None
+        if strict_cold:
+            native_namespace = vars(sys.modules['__main__'])
+            cold_hooks = native_namespace.get('_AUTOMATION_STRICT_COLD_HOOKS')
+            if not isinstance(cold_hooks, _StrictColdCacheHooks):
+                raise ValueError("strict cold cache round requires managed request-isolation hooks")
+            cold_hooks.start_round(scope)
         try:
             rc, _ = stream_process(command, native_root, scope["stdout_log"], scope["stderr_log"],
                                    echo=True, group=True, shell=keywords.get("shell", False),
                                    tee_paths=[native_root / name for name in ("aisbench.log", "aisbench_all.log")] if split_streams else (),
                                    chunk_index=root / "stream_chunks.jsonl",
                                    **({"executable": executable} if executable else {}))
+            if cold_hooks is not None:
+                cold_hooks.finish_round()
         except BaseException as error:
             scope.update(state="ERROR", reason="scope output/execution failure: " + str(error), return_code=1)
             atomic_json(evidence_dir / "scopes.json", scopes)
@@ -1018,8 +1357,9 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
                 with Path(scope[stream]).open("r", encoding="utf-8", errors="replace") as raw:
                     shutil.copyfileobj(raw, parsed, length=65536)
                 parsed.write("\n")
-        scope.update(success_requests=request_count_file(parser_log, "Success Requests"),
-                     failed_requests=request_count_file(parser_log, "Failed Requests"))
+        stage = scope["measurement_stage"]
+        scope.update(success_requests=request_count_file(parser_log, "Success Requests", stage),
+                     failed_requests=request_count_file(parser_log, "Failed Requests", stage))
         artifacts = root / "artifacts"
         artifacts.mkdir(exist_ok=True)
         experiment = []
@@ -1042,12 +1382,27 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
             scope["accuracy_results"] = [str(path) for path in artifacts.rglob("*")
                                          if path.is_file() and path.suffix.lower() in {".json", ".jsonl", ".csv"}]
         try:
-            save_file = importlib.import_module("save_file")
-            save_file.open = streaming_native_open
-            scope["parser_profile"] = "upstream-get-data-iterator-v1"
             npu = int(option(arguments, "--npu_num", "1"))
             rr = "0" if phase == "prefix" else option(arguments, "--request_rate", "0")
-            row, _ = save_file.get_data(str(parser_log), rr, npu, option(arguments, "--repeat_rate", "0"))
+            if stage == "stable" and not accuracy:
+                capture = read_stage_result(root, stage, npu, rr, option(arguments, "--repeat_rate", "0"),
+                                            test_type=option(arguments, "--test_type", "stream"))
+                row = capture["row"]
+                scope.update(full_counts=capture["full_counts"], measurement=capture["measurement"],
+                             stage_counts=capture["counts"], parser_profile="official-stage-artifacts-v1")
+                scope["counts"] = dict(capture["counts"], planned=scope["planned_requests"],
+                                       planned_verified=scope["planned_verified"],
+                                       planned_source=scope["planned_source"])
+                # Terminal counters remain independent evidence, not substitutes
+                # for missing official stage counters or full request details.
+                if (scope["success_requests"] != capture["counts"]["success"]
+                        or scope["failed_requests"] != capture["counts"]["failed"]):
+                    raise ValueError("stable terminal request counters differ from official stage statistics")
+            else:
+                save_file = importlib.import_module("save_file")
+                save_file.open = streaming_native_open
+                scope["parser_profile"] = "upstream-get-data-iterator-v1"
+                row, _ = save_file.get_data(str(parser_log), rr, npu, option(arguments, "--repeat_rate", "0"))
             with Path(scope["result_csv"]).open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=list(row))
                 writer.writeheader()
@@ -1174,7 +1529,9 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
             scope["counts"] = dict(planned=scope.get("planned_requests", option(arguments, "--data_num")),
                                   total=scope.get("raw_row", {}).get("total_req"),
                                   success=scope.get("success_requests"), failed=scope.get("failed_requests"),
-                                  cancelled=None, attempts=None)
+                                  cancelled=(scope.get("stage_counts", {}).get("cancelled")
+                                             if scope.get("measurement_stage") == "stable" else None),
+                                  attempts=None)
             scope["counts"].update(planned_source=scope.get("planned_source", "cli_unverified"),
                                    planned_verified=scope.get("planned_verified", False))
         main = [scope for scope in scopes if scope["phase"] == "main"]
@@ -1197,6 +1554,8 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
             report.update(state=worst["state"], reason=worst["reason"])
             report["raw_row"] = main[-1].get("raw_row", {})
             report["selected_scope_id"] = main[-1]["scope_id"]
+            report["measurement_stage"] = main[-1].get("measurement_stage", "total")
+            report["summarizer"] = main[-1].get("summarizer", "default_perf")
         for scope in scopes:
             scope_file = evidence_dir / scope["scope_id"] / "scope.json"
             if scope_file.parent.is_dir():

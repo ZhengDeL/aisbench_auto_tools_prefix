@@ -2069,6 +2069,13 @@ def supervise(script: Path, arguments: list[str]) -> int:
             emit(job.alias, f"本批次终止：{safe_error}", "api_batch_failed", "ERROR", error_type=type(error).__name__)
     finally:
         for job in jobs:
+            if job.process is None and (not job.output_label or not job.metadata.get('host_output_dir')):
+                # Configuration can fail before the worker returns validated
+                # paths/model metadata. Keep a failure index inside this batch;
+                # never publish into an unvalidated user-supplied output path.
+                job.output_label = job.output_label or safe_slug(job.alias, 48)
+                job.metadata = {**job.metadata,
+                                'host_output_dir': str(batch_path / 'tasks' / job.output_label)}
             if job.process is None and job.state == "pending":
                 finish_job(job, "not_started", None)
         try:

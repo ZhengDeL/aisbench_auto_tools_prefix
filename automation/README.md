@@ -87,6 +87,25 @@ bash run_benchmark.sh automation/examples/test_a.env automation/examples/test_b.
 
 上述请求数公式适用于生成数据。显式设置 `dataset` 时，文件必须在容器内可读；原生使用文件的全部记录，`data_num` 不会截取或补齐该文件。请先确认实际记录数，再安排负载和预算。
 
+场景可使用原生新增的 `reset_corpus`、`reverse_dataset`，均填写 JSON 布尔值。`reset_corpus=true` 清理本轮隔离运行副本中的语料使用记录，不删除已生成的数据集，也不保证现有数据缓存重新生成。`reverse_dataset=true` 按原生分块规则生成主测数据副本：块大小通常为 `prefix_num`，重复率100%时为 `dp × prefix_num`；第1、3、5等块内逆序，其余块保序。它不是整份文件倒序，块大小为1时顺序不变。实际使用的数据副本仍作为测量证据保留。
+
+### 稳态统计
+
+`PERF_SUMMARIZER` 控制每份配置的性能统计方式，仅接受以下两个值：
+
+| 值 | 主测指标口径 |
+|---|---|
+| `default_perf`（默认） | 原生 `total` 全程统计 |
+| `stable_stage` | 原生 `stable` 稳态区间及其选中请求 |
+
+在完整配置文件中设置 `export PERF_SUMMARIZER=stable_stage`，照常执行 `bash run_benchmark.sh ./service.env` 即可。不需要修改 `aisbench_auto_tools_prefix/config.py`。工具将所选值写入容器的运行副本，固定性能测试和摸高使用同一种口径；多份配置可分别选择。当前没有同名场景覆盖，不能在 `SCENARIOS_JSON` 内写 `PERF_SUMMARIZER`。
+
+稳态不是“额外预热几次后统计”，也不等于持续压测。AISBench 根据请求时间线识别稳态区间，只选择符合其区间定义的请求计算指标。请求数仍按原配置执行，工具不会为形成稳态偷偷增加请求或扩大并发。请求太少、未达到并发条件或未形成有效窗口时，该轮不能作为有效稳态测量；摸高也不能把它当成通过点或延迟超限边界。应根据单请求耗时和实际并发曲线安排足够样本，再核对稳态区间。
+
+两类计数分别核对：**全量请求计数**用于确认实际输入数据是否执行完整、失败请求是否超限；**稳态样本计数**对应 CSV 所选测量窗口。`stable` 的 `total_req` 不要求等于全量数据条数，但必须与原生选中的稳态结果一致。稳态阶段、原始来源及全量计数保留在该轮元数据和作用域索引，23 列 CSV 不增加字段。
+
+启用前缀准备时，准备阶段仍使用 `default_perf`，只有主测使用 `stable_stage`，因为准备请求可能只有少量样本或单 token 输出。`test_accuracy=true` 不使用性能 summarizer，继续保留完整精度评分流程。失败请求门禁始终检查全量请求，不能因为失败发生在稳态区间之外而忽略。`POD_INFO` 计数采集仍覆盖原有前后采样范围，不改写为稳态子集的缓存命中率。
+
 `test_accuracy=true` 使用 GSM8K 精度流程，只支持固定并发，不能与 `"max"` 组合。未指定 `dataset` 时，工具从锁定原生仓的 `GSM8K.jsonl` 选择 `data_num` 条真实问题和金标，保留来源行号及校验值；不会按 `input_len` 把问题合成为长输入，配置层的上下文门禁仍会执行。显式数据集使用全部记录，须包含非空 `question` 和带 `#### ` 金标的 `answer`，格式错误在发请求前报错。
 
 精度结果保留实际预测、金标及逐题判定，见该轮 `accuracy_dataset.json`、`evaluation.json` 的精度作用域和 `scope_*/artifacts/experiment/`。模型答错或准确率低不表示工具失败；工具检查评分提取、逐题判定和分母是否一致，不设置模型准确率合格线。精度测试的性能字段留空，不能把准确率、缺失项或原生性能占位值填入性能 CSV。
@@ -118,7 +137,19 @@ bash run_benchmark.sh automation/examples/test_a.env automation/examples/test_b.
 
 `POD_INFO` 是可选的后端缓存计数端点列表，例如 `192.168.1.10:9081,192.168.1.11:9081`。为空时不采集缓存计数，前缀准备和主测照常执行，也不会猜测模型服务的 `/metrics` 地址。需要采集时应填写实际提供计数的后端地址；如果后端与推理服务共用端口，也应显式填写。其数量不自动设置 `dp`；指标端点共享时，缓存计数也可能包含其他流量。
 
-如 Prefill 用单个 HTTP 端口承载内部 DP，可在该服务的 `.env` 中设置 `export PREFILL_RANK_WARMUP_URL="http://192.168.1.10:8367"`。启用 `prefix_test` 的性能用例会使用刚生成的同一份前缀数据，以 `X-data-parallel-rank` 定向到该 P 入口的所有 DP。用例的 `dp` 应与该入口暴露的 rank 数一致。定向步骤记录在 `cache_metrics.json` 的 `prefill_rank_warmup`，原生预热和主测继续通过 `API_URL`，并保留各自的计数与结果。默认留空，供每 rank 独立端口等现有配置按原方式运行。
+`PREFILL_RANK_WARMUP_URL` 是可选的定向前缀准备入口，默认留空，不增加请求。只有 `dataset_type=prefix_cache`、`prefix_test=true` 的性能用例使用它；普通性能和精度用例不使用。需要时可设置 `export PREFILL_RANK_WARMUP_URL="http://192.168.1.10:8367"`，端口按实际部署填写。该地址必须直接提供 `/v1/chat/completions` 和 `/metrics`，不填写网关路径或完整聊天路径。
+
+这里的 `dp` 是**这一个入口实际可见的引擎 rank 数**，不是 NPU 数、其他 Prefill 端口的 rank 数，也不是整套 P/D 集群的 DP 总数。工具先检查该端口的目标模型 query/hit 计数，再按 `X-data-parallel-rank` 发送同一份生成前缀；rank 数不符时，在发出定向推理请求前停止。例如某直连端口只暴露 engine 0，即使另一端口暴露 engine 1，这一个地址也只能按 `dp=1` 验证。只做转发、不能提供相应 rank 计数的 Proxy 不适合作为此地址。
+
+定向步骤以去重后的前缀数 P、可见 rank 数 D 计算额外请求：首次为 P×D；必要时每条前缀最多补一次验证，总计不超过 2×P×D。每条请求只生成 1 token、不使用流式，并发上限为 2。它不会自动循环重试来追求命中。实际发送尝试数记录为 `requests.initial`、`requests.verification`、`requests.total`，客户端并发上限记录为 `max_concurrency`。这些是额外准备请求，不加入原生主测 CSV 的请求数；原生前缀准备与主测仍通过 `API_URL` 执行。
+
+结果在 `cache_metrics.json` 的 `prefill_rank_warmup` 中分开记录路由和缓存：
+
+- `route_verified=true` 表示每个目标 rank 的 query 增量与该次请求的 prompt token 数精确对应，其他可见 rank 无额外 query 增量。计数缺失、变化、重置、路由不符或其他流量干扰均不能独立确认路由，不会放宽为“增量大于等于请求量”。
+- `cache_verification.state=verified` 表示命中增量覆盖可缓存的完整前缀。优先采用正的 `cache_hit_alignment_tokens`，也可按正的 `block_size` 推导，并记录各 rank 的 `cache_alignment_source`、对齐长度和所需命中量。
+- 无可用对齐规则时为 `unavailable`；已知正对齐长度、但前缀不足一个可缓存块时为 `not_applicable`。这两种情况可以确认路由，不能称缓存已验证。`state=pass` 保留路由检查成功的含义，缓存结论应查看上述独立字段；明确缓存未复用时会停止该轮。
+
+请求数和命中量按单入口、目标模型、各 rank 保存。该证据只覆盖实际发送的前缀和可见 rank，不能等同整个 P 集群已热缓存，也不能替代主测命中率或 SLA 结果。验证时应避免其他流量，否则即使服务和路由本身正常，也可能无法独立核对计数。
 
 上述策略适用于 `run_benchmark.sh` 自动化入口；直接运行内层原生脚本时，仍采用原仓自身的默认行为。
 
@@ -256,13 +287,13 @@ scenario,current_time,input_len,output_len,total_req,max_cc,cc,rr,TTFT avg,TTFT 
 |---|---|
 | `scenario`, `current_time` | 展开的轮次名、原生解析汇总时的时间标识；后者不是请求开始时间；重复轮次独立标识 |
 | `input_len`, `output_len` | 选定主测试作用域内成功请求的平均输入/输出 token 数；不是配置的合成输入长度或最大输出上限 |
-| `total_req` | 选定主测试作用域的请求数，不累加预热、其他尝试或其他轮次 |
+| `total_req` | 选定主测试作用域及统计阶段的请求数；稳态模式只计其子集，不累加预热、其他尝试或其他轮次 |
 | `max_cc` | 该作用域归档模型配置的 `batch_size`，即配置目标并发；不是实测在途请求峰值 |
 | `cc` | 原生统计窗口内的平均在途并发；当前默认 total 口径为成功请求 E2EL 累计时长除以统计时长 |
 | `rr` | 该作用域配置的 `request_rate`，请求/s；0 表示不限制发送速率，不是实测请求率 |
 | `TTFT avg`, `TTFT P90` | 首 token 延迟，毫秒 |
 | `TPOT avg`, `TPOT SLO_P90` | 逐请求 TPOT 的均值/P90，毫秒；TPOT 为首 token 后耗时除以剩余输出 token 数，不是把所有响应 chunk 间隔混合求分位数 |
-| `E2E_time` | 整轮 Benchmark Duration，秒；不是单请求 E2EL |
+| `E2E_time` | 选中阶段的 Benchmark Duration，秒；稳态模式为稳态窗口时长，不是整轮墙钟时间或单请求 E2EL |
 | `output_throughput`, `E2E_throughput` | 全局输出/输入加输出吞吐，token/s |
 | `single_output_throughput`, `single_E2E_throughput` | 对应全局吞吐除以 `NPU_NUM`，分母口径必须注明 |
 | `qps`, `qpm` | 成功请求数除以统计时长所得请求/s；`qpm` 为原生已舍入的 `qps × 60` |
@@ -363,7 +394,7 @@ python3 -B automation/core/aisbench_result_validation.py \
 
 ## 更新原生仓
 
-当前锁定 [原仓 PR #28](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/pull/28) 的提交 [4c2c484](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/commit/4c2c484f73aaa28c8584a8b5c5fb6574dba1ac95)，基于原仓 `main` 的 `ac06bd619726663ac8c7b0c84c9b3cdbb041b062`。该提交修复日志重复解析时的指标字典污染；发布时 PR 尚未合并到原仓 `main`。本仓通过 subtree 保留完整来源历史，原生子树与所选提交整树一致；运行时不自动跟随浮动分支。
+当前锁定[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)。该版本已包含日志重复解析修复，以及 `reset_corpus`、`reverse_dataset` 等数据集选项。本仓通过 subtree 保留来源历史，原生子树与所选提交整树一致；运行时不自动跟随浮动分支。
 
 先确认工作区干净、处于升级维护分支，按需添加上游 remote（已有则省略第一条）：
 
@@ -371,13 +402,13 @@ python3 -B automation/core/aisbench_result_validation.py \
 git remote add upstream https://github.com/rayn-zzz/aisbench_auto_tools_prefix.git
 git fetch upstream main
 TARGET_UPSTREAM="$(git rev-parse upstream/main)"
-git log --oneline 4c2c484f73aaa28c8584a8b5c5fb6574dba1ac95.."$TARGET_UPSTREAM"
+git log --oneline c8af996bdbcd2e665675c8e3e282671fdb7c95bf.."$TARGET_UPSTREAM"
 git subtree merge --prefix=aisbench_auto_tools_prefix "$TARGET_UPSTREAM"
 git diff --exit-code "$TARGET_UPSTREAM^{tree}" HEAD:aisbench_auto_tools_prefix
 ```
 
 使用完整历史，不添加 `--squash`；命令含义见 [Git subtree 官方文档](https://github.com/git/git/blob/master/contrib/subtree/git-subtree.adoc)。合并后原生目录应与选定提交的整棵树一致，包含文件内容和模式。出现冲突时先查明来源；不要把自动化兼容修改留在原生目录。
 
-目前固定源来自尚未合并的 PR。原仓合并该修复前，不要把较旧的 `upstream/main` 当作升级目标；否则可能无法完成上述整树一致性检查。待原仓合并后，先确认目标提交包含该修复，再按上述步骤同步。
+先核对目标提交的版本及变更，不要仅凭分支名判断它比当前基线更新。同步后必须完成整树检查，不能保留混入原生目录的本地兼容补丁。
 
 随后在本地维护记录中更新原生提交号、文件内容和模式清单，审查原生配置、CLI 和结果接口变化，在 `core/` 适配并补充本地回归测试。更新记录不能替代原生文件的实际比对；最后重新验证目标镜像、实际服务和数值提取，保留对应上游提交号及证据。

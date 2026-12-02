@@ -8,6 +8,8 @@ import json
 import re
 import hashlib
 import sys
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from aisbench_artifact_archive import path_is_relative_to
@@ -172,6 +174,234 @@ def scope_counts(scope: Mapping[str, Any]) -> dict[str, int | None]:
             raise ValueError("invalid scope request count")
         result[name] = int(value)
     return result
+
+
+def _stage_number(value, unit="", *, integral=False):
+    """Read an original AISBench value without discarding or guessing its unit."""
+    if isinstance(value, bool):
+        raise ValueError("boolean performance value")
+    match = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*", str(value))
+    if not match:
+        raise ValueError("invalid performance value: " + str(value))
+    try:
+        number = Decimal(match.group(1))
+    except InvalidOperation as error:
+        raise ValueError("invalid performance number") from error
+    actual_unit = match.group(2)
+    if unit == "ms" and actual_unit in {"ms", "s", "us", "µs", "μs"}:
+        number *= {"ms": Decimal(1), "s": Decimal(1000), "us": Decimal(".001"),
+                   "µs": Decimal(".001"), "μs": Decimal(".001")}[actual_unit]
+    elif actual_unit != unit:
+        raise ValueError("unexpected performance unit: expected " + repr(unit) + ", got " + repr(actual_unit))
+    if not number.is_finite() or number < 0 or (integral and number != number.to_integral_value()):
+        raise ValueError("nonfinite, negative or nonintegral performance value")
+    return number
+
+
+def _unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate original JSON field: " + key)
+        result[key] = value
+    return result
+
+
+def _stage_owned(path, scope_dir):
+    """Every selected source must be a regular file inside this exact scope."""
+    scope_dir, path = Path(scope_dir).absolute(), Path(path).absolute()
+    if not path_is_relative_to(path, scope_dir):
+        raise ValueError("performance source is outside its scope")
+    for parent in (path, *path.parents):
+        if parent.is_symlink():
+            raise ValueError("performance source or parent is linked")
+        if parent == scope_dir:
+            break
+    if not path.is_file():
+        raise ValueError("original performance source is missing: " + str(path))
+    return path
+
+
+def _full_request_counts(path):
+    """Count final logical requests, including failures outside the stable window."""
+    digest, identities = hashlib.sha256(), set()
+    success = failed = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            digest.update(line)
+            if not line.strip():
+                continue
+            row = json.loads(line, object_pairs_hook=_unique_json)
+            if not isinstance(row, dict) or type(row.get("success")) is not bool:
+                raise ValueError("original request detail lacks a final boolean success status")
+            identity = row.get("id")
+            if isinstance(identity, bool) or not isinstance(identity, (int, str)) or str(identity) == "":
+                raise ValueError("original request detail lacks a logical request identity")
+            if identity in identities:
+                raise ValueError("duplicate logical request in original performance details")
+            identities.add(identity)
+            if row["success"]:
+                success += 1
+            else:
+                failed += 1
+    if not identities:
+        raise ValueError("original request details contain no completed logical requests")
+    return dict(total=success + failed, success=success, failed=failed, cancelled=0,
+                verified=True, sha256=digest.hexdigest())
+
+
+def read_stage_result(scope_dir, stage, npu_num, request_rate, repeat_rate,
+                      current_time=None, test_type="stream"):
+    """Project one explicit AISBench stage from its original CSV and JSON.
+
+    The stable summarizer measures a subset. Its selected counters therefore
+    remain separate from the complete logical-request evidence. No latency or
+    throughput is recalculated from request details or a different stage.
+    """
+    if stage != "stable":
+        raise ValueError("the original artifact projection requires stage=stable")
+    if test_type not in {"stream", "text"}:
+        raise ValueError("invalid performance test type")
+    npu = _stage_number(npu_num, integral=True)
+    rate, repeat = _stage_number(request_rate), _stage_number(repeat_rate)
+    if npu <= 0 or repeat > 1:
+        raise ValueError("invalid NPU divisor or prefix fraction")
+    root = Path(scope_dir).absolute()
+    performances = root / "artifacts" / "experiment" / "performances"
+    candidates = []
+    for path in performances.glob("*/*.csv"):
+        _stage_owned(path, root)
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            header = next(csv.reader(handle), [])
+        if "Performance Parameters" in header and "Stage" in header:
+            candidates.append(path)
+    if len(candidates) != 1:
+        raise ValueError("expected exactly one original model/dataset performance result in this scope")
+    performance = candidates[0]
+    common_path = _stage_owned(performance.with_suffix(".json"), root)
+    details_path = _stage_owned(performance.with_name(performance.stem + "_details.jsonl"), root)
+    common = json.loads(common_path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json)
+    if not isinstance(common, dict):
+        raise ValueError("invalid original common-metric document")
+
+    def common_value(name, unit="", *, integral=False):
+        stages = common.get(name)
+        if not isinstance(stages, dict) or stage not in stages:
+            raise ValueError("original common metric is missing selected stage: " + name)
+        return _stage_number(stages[stage], unit, integral=integral)
+
+    metrics, seen = {}, set()
+    with performance.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = reader.fieldnames or []
+        if len(fields) != len(set(fields)) or not {"Performance Parameters", "Stage", "Average", "P90", "N"}.issubset(fields):
+            raise ValueError("invalid or ambiguous original performance CSV header")
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("malformed original performance CSV row")
+            key = (row["Performance Parameters"].strip(), row["Stage"].strip())
+            if key in seen:
+                raise ValueError("duplicate original performance metric and stage")
+            seen.add(key)
+            if key[1] == stage:
+                metrics[key[0]] = row
+    if not metrics:
+        raise ValueError("no stable stage was formed; increase the number of requests or inspect the concurrency plot")
+    counts = dict(total=int(common_value("Total Requests", integral=True)),
+                  success=int(common_value("Success Requests", integral=True)),
+                  failed=int(common_value("Failed Requests", integral=True)), cancelled=0)
+    if counts["total"] <= 0 or counts["success"] <= 0 or counts["total"] != counts["success"] + counts["failed"]:
+        raise ValueError("stable-stage request counters do not describe a usable measurement")
+    full_counts = _full_request_counts(details_path)
+    if any(counts[key] > full_counts[key] for key in ("total", "success", "failed")):
+        raise ValueError("stable-stage counters exceed complete logical-request counters")
+
+    def metric(name, column="Average", unit=""):
+        if name not in metrics:
+            raise ValueError("original stable performance metric is missing: " + name)
+        count = _stage_number(metrics[name]["N"], integral=True)
+        if count <= 0 or count > counts["success"]:
+            raise ValueError("original stable metric has an invalid sample count: " + name)
+        if name in {"E2EL", "InputTokens", "OutputTokens", "TTFT"} and count != counts["success"]:
+            raise ValueError("original stable metric sample count differs from successful stable requests")
+        return _stage_number(metrics[name][column], unit)
+
+    duration = common_value("Benchmark Duration", "ms") / 1000
+    if duration <= 0:
+        raise ValueError("stable-stage duration must be positive")
+    qps = common_value("Request Throughput", "req/s")
+    output_tp = common_value("Output Token Throughput", "token/s")
+    total_tp = common_value("Total Token Throughput", "token/s")
+    output_len = metric("OutputTokens")
+    row = dict(current_time=current_time or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               input_len=str(metric("InputTokens")), output_len=str(output_len),
+               total_req=str(counts["total"]), max_cc=str(common_value("Max Concurrency", integral=True)),
+               cc=str(common_value("Concurrency")), rr=str(rate),
+               **{"TTFT avg": str(metric("TTFT", unit="ms")) if test_type == "stream" else "",
+                  "TTFT P90": str(metric("TTFT", "P90", "ms")) if test_type == "stream" else "",
+                  "TPOT avg": str(metric("TPOT", unit="ms")) if "TPOT" in metrics and test_type == "stream" else "",
+                  "TPOT SLO_P90": str(metric("TPOT", "P90", "ms")) if "TPOT" in metrics and test_type == "stream" else ""},
+               E2E_time=str(duration), output_throughput=str(output_tp), single_output_throughput=str(output_tp / npu),
+               E2E_throughput=str(total_tp), single_E2E_throughput=str(total_tp / npu),
+               qps=str(qps), qpm=str(qps * 60), input_token_throughput=str(common_value("Input Token Throughput", "token/s")),
+               prefill_token_throughput=(str(common_value("Prefill Token Throughput", "token/s"))
+                                         if isinstance(common.get("Prefill Token Throughput"), dict)
+                                         and stage in common["Prefill Token Throughput"] else ""),
+               repeat_rate=str(repeat), **{"E2EL avg": str(metric("E2EL", unit="ms")),
+                                          "E2EL P90": str(metric("E2EL", "P90", "ms"))})
+    if test_type == "stream" and output_len > 1 and "TPOT" not in metrics:
+        raise ValueError("missing stable TPOT for a multi-token streaming measurement")
+    row = normalize_result(row, test_type=test_type)
+    sources = {}
+    for name, path in (("performance", performance), ("common", common_path), ("details", details_path)):
+        source_hash = full_counts["sha256"] if name == "details" else hashlib.sha256(path.read_bytes()).hexdigest()
+        sources[name] = dict(path=path.relative_to(root).as_posix(), sha256=source_hash)
+    full_counts["source"] = sources["details"]["path"]
+    measurement = dict(schema_version=1, stage=stage, summarizer="stable_stage", sources=sources,
+                       npu_num=int(npu), request_rate=str(rate), repeat_rate=str(repeat), test_type=test_type)
+    return dict(row=row, counts=counts, full_counts=full_counts, measurement=measurement)
+
+
+def validate_stable_scope(scope, base_dir=None):
+    """Re-read original stage sources; metadata alone cannot certify a result."""
+    if scope.get("measurement_stage") != "stable" or scope.get("summarizer") != "stable_stage":
+        raise ValueError("stable measurement stage and summarizer identity differ")
+    source = scope.get("source_csv") or scope.get("result_csv")
+    if not source:
+        raise ValueError("stable scope has no result CSV")
+    path = Path(source)
+    if not path.is_absolute():
+        path = Path(base_dir or ".") / path
+    if base_dir is not None and not path_is_relative_to(path.resolve(), Path(base_dir).resolve()):
+        raise ValueError("stable scope is outside its output directory")
+    root = path.absolute().parent
+    _stage_owned(path, root)
+    measurement = scope.get("measurement")
+    if not isinstance(measurement, dict) or measurement.get("schema_version") != 1:
+        raise ValueError("stable scope lacks original source metadata")
+    row = read_last_result(path, str(scope.get("test_type", "stream")))
+    actual = read_stage_result(root, "stable", measurement.get("npu_num"), measurement.get("request_rate"),
+                               measurement.get("repeat_rate"), current_time=row["current_time"],
+                               test_type=str(scope.get("test_type", "stream")))
+    if measurement != actual["measurement"] or scope.get("full_counts") != actual["full_counts"]:
+        raise ValueError("stable scope original sources or full request counters differ")
+    counts = scope_counts(scope)
+    if counts["total"] is None and isinstance(scope.get("stage_counts"), dict):
+        counts = scope_counts(dict(counts=scope["stage_counts"]))
+    for name in ("total", "success", "failed", "cancelled"):
+        if counts[name] != actual["counts"][name]:
+            raise ValueError("stable scope measured request counters differ: " + name)
+    for name in (*CANONICAL_COLUMNS, "repeat_rate", "E2EL avg", "E2EL P90"):
+        left, right = str(row.get(name, "")), str(actual["row"].get(name, ""))
+        if left == right:
+            continue
+        try:
+            equal = Decimal(left).is_finite() and Decimal(left) == Decimal(right)
+        except InvalidOperation:
+            equal = False
+        if not equal:
+            raise ValueError("stable scope projection differs from original stage: " + name)
+    return actual["full_counts"]
 
 
 def normalize_scope_row(scope: Mapping[str, Any], base_dir: Path | None = None) -> dict[str, str]:
@@ -350,7 +580,11 @@ def selected_measurement(report: Mapping[str, Any], base_dir: Path) -> tuple[dic
                     or counts['total'] != counts['success'] + counts['failed'] + (counts['cancelled'] or 0)
                     or float(row['total_req']) != counts['total']):
                 raise ValueError('selected scope has no reconciled completed request counters')
-            if scope.get('planned_verified', (scope.get('counts') or {}).get('planned_verified', False)) and counts['planned'] != counts['total']:
+            if scope.get('measurement_stage') == 'stable':
+                full = validate_stable_scope(scope, base_dir)
+                if scope.get('planned_verified', (scope.get('counts') or {}).get('planned_verified', False)) and counts['planned'] != full['total']:
+                    raise ValueError('stable scope did not complete its full input dataset')
+            elif scope.get('planned_verified', (scope.get('counts') or {}).get('planned_verified', False)) and counts['planned'] != counts['total']:
                 raise ValueError('selected scope did not complete its actual dataset')
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
         return {}, {}, str(error)

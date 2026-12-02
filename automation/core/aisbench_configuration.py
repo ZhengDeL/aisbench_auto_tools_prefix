@@ -12,6 +12,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 IMAGE = 'ghcr.io/aisbench/aisbench_benchmark:v3.1-20261013-master-openeuler24.03-py311'
 PEAK_NEW_DEFAULTS = {
@@ -30,6 +31,7 @@ ENV_DEFAULTS = {
     'MODEL_NAME': 'your-model', 'MODEL_HOST_PATH': '/mnt/models/your-model',
     'TOOLS_HOST_DIR': '', 'HOST_IP': '192.168.1.10', 'HOST_PORT': '8000',
     'API_KEY': '', 'API_URL': '', 'SERVICE_ID': '', 'FAILED_REQ_LIMIT': '0',
+    'PERF_SUMMARIZER': 'default_perf',
     'MAX_CONTEXT_LEN': '512000', 'NPU_NUM': '1', 'POD_INFO': '',
     'PREFILL_RANK_WARMUP_URL': '',
     'DATA_NUM_MULTIPLIER': '4', 'PEAK_MIN_CONCURRENCY': '1',
@@ -39,7 +41,10 @@ ENV_DEFAULTS = {
     **{name: entry[0] for name, entry in PEAK_NEW_DEFAULTS.items()},
 }
 PUBLIC_ENV_NAMES = tuple(ENV_DEFAULTS)
-BOOLEAN_OPTIONS = {'prefix_test', 'enable_think', 'test_accuracy', 'strict_cold_cache'}
+BOOLEAN_OPTIONS = {'prefix_test', 'enable_think', 'test_accuracy', 'strict_cold_cache',
+                   'reset_corpus', 'reverse_dataset'}
+# These flags belong to the automation wrapper, not the pristine native CLI.
+AUTOMATION_OPTIONS = {'strict_cold_cache'}
 VALUE_OPTIONS = {
     'input_len', 'output_len', 'data_num', 'concurrency', 'request_rate',
     'test_type', 'dataset', 'repeat', 'npu_num', 'dataset_type', 'prefix_num',
@@ -72,6 +77,26 @@ def number(value: Any, name: str, minimum: float | None = None) -> float:
     return result
 
 
+def prefill_warmup_url(value: str) -> str:
+    """Freeze only a direct service base URL; never persist URL credentials."""
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError('PREFILL_RANK_WARMUP_URL 不能包含换行或控制字符')
+    base = value.strip().rstrip('/')
+    if not base:
+        return ''
+    try:
+        parts = urlsplit(base)
+        if (parts.scheme not in {'http', 'https'} or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.path or parts.query or parts.fragment or '?' in base or '#' in base
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in base)
+                or parts.port == 0):
+            raise ValueError('invalid direct service URL')
+    except ValueError:
+        raise ValueError('PREFILL_RANK_WARMUP_URL 必须为无账号、路径、查询参数的HTTP(S)服务基址，端口为1..65535') from None
+    return base
+
+
 def effective_environment(environment: dict[str, str], release_root: Path) -> dict[str, str]:
     values = {key: str(environment.get(key) or default) for key, default in ENV_DEFAULTS.items()}
     values['TOOLS_HOST_DIR'] = str(Path(values['TOOLS_HOST_DIR'] or release_root / 'aisbench_auto_tools_prefix').resolve())
@@ -98,6 +123,9 @@ def effective_environment(environment: dict[str, str], release_root: Path) -> di
             integer(values[key], key, 0 if key in {'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
     if values['PEAK_HARD_CAP'] not in {'0', '1'}:
         raise ValueError('PEAK_HARD_CAP 必须为0或1')
+    if values['PERF_SUMMARIZER'] not in {'default_perf', 'stable_stage'}:
+        raise ValueError('PERF_SUMMARIZER 必须为 default_perf 或 stable_stage')
+    values['PREFILL_RANK_WARMUP_URL'] = prefill_warmup_url(values['PREFILL_RANK_WARMUP_URL'])
     if not values['MODEL_NAME'] or any(c in values['MODEL_NAME'] for c in '\r\n\0'):
         raise ValueError('MODEL_NAME 不能为空或包含换行')
     return values
@@ -145,7 +173,7 @@ def cli_arguments(values: dict[str, Any]) -> list[str]:
 
 def build_plan(environment: dict[str, str], config_path: Path) -> dict[str, Any]:
     env = environment
-    allowed = native_options(Path(env['TOOLS_HOST_DIR']))
+    allowed = native_options(Path(env['TOOLS_HOST_DIR'])) | AUTOMATION_OPTIONS
     fixed, peaks = [], []
     names, archive_names, slugs = set(), set(), set()
 

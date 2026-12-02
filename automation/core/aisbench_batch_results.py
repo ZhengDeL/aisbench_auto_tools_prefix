@@ -24,7 +24,7 @@ METRIC_COLUMNS = (
 ).split(',')
 IDENTITY_COLUMNS = ['task', 'model', 'endpoint', 'service_id', 'run_id', 'source_csv']
 TERMINAL_STATES = {'success', 'failed', 'cancelled', 'cleanup_failed', 'not_started'}
-_SECRET_KEYS = re.compile(r'(?i)^(?:api[_-]?key|password|passwd|secret|authorization|access_token|bearer_token|api_url|url)$')
+_SECRET_KEYS = re.compile(r'(?i)^(?:api[_-]?key|password|passwd|secret|authorization|access_token|bearer_token|api_url|prefill_rank_warmup_url|url)$')
 _COPIED_LOGS: dict[tuple[str, str], tuple[int, int]] = {}
 _VOLATILE_STATUS_KEYS = {'elapsed', 'elapsed_seconds', 'updated_at'}
 _PUBLICATIONS: dict[tuple[str, str], tuple[str, str, dict[Path, bytes], list[str]]] = {}
@@ -89,6 +89,7 @@ def save_effective_config(task_path: Path, metadata: dict[str, Any],
     names = ('MODEL_NAME', 'MODEL_HOST_PATH', 'TOOLS_HOST_DIR', 'CONTAINER_NAME',
              'EXPECTED_IMAGE', 'HOST_OUTPUT_DIR', 'HOST_IP', 'HOST_PORT', 'SERVICE_ID',
              'DATA_NUM_MULTIPLIER', 'NPU_NUM', 'PEAK_HARD_CAP', 'FAILED_REQ_LIMIT',
+             'PERF_SUMMARIZER', 'PREFILL_RANK_WARMUP_URL',
              'MAX_CONTEXT_LEN', 'PEAK_MIN_CONCURRENCY', 'PEAK_MAX_MULTIPLIER',
              'PEAK_DATA_MULTIPLIER', 'PEAK_WAIT_SECONDS', 'PEAK_TTFT_LIMIT', 'PEAK_TPOT_LIMIT')
     payload = {key: environment[key] for key in names if key in environment}

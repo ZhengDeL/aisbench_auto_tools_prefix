@@ -6,7 +6,7 @@
 
 原生仓保留在 `aisbench_auto_tools_prefix/`，自动化代码位于 `automation/`。运行时使用原生代码副本，配置、缓存和结果均写在原生目录之外，便于后续同步上游。
 
-本版原生代码采用 [原仓 PR #28 的固定提交 4c2c484](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/pull/28)，修复重复解析日志时 E2EL 被指标字典覆盖的问题。PR 尚未合并到原仓 `main`；原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
+原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
 
 ## 运行条件
 
@@ -33,6 +33,7 @@ ghcr.io/aisbench/aisbench_benchmark:v3.1-20261013-master-openeuler24.03-py311
 | `HOST_IP`、`HOST_PORT` | 模型服务地址和端口 |
 | `NPU_NUM` | 吞吐归一化使用的卡数或 NPU 芯片数，报告时注明口径 |
 | `POD_INFO` | 可选的后端缓存计数端点；为空时不采集，不自动使用模型服务端口 |
+| `PERF_SUMMARIZER` | 性能统计模式：`default_perf` 为全程统计，`stable_stage` 为稳态统计 |
 | `SCENARIOS_JSON` | 输入长度、输出长度、并发、摸高阈值等测试场景 |
 
 仓库中的地址、模型名和路径均为示例，使用前应填写实际值。默认 `config.env` 包含两组 64K 输入场景、固定并发和摸高。首次检查流程时，建议先编辑小规模示例：
@@ -62,6 +63,18 @@ bash run_benchmark.sh ./config.env
 ### 严格冷缓存场景
 
 在生成普通性能数据的 0% 前缀场景中，可设置 "strict_cold_cache" 为 true，并通过 run_benchmark.sh 启动。每条输入带有唯一前缀，每轮使用独立的 cache_salt。工具根据 Prefill 的主测增量判定冷缓存，缺少查询证据或出现命中时该轮无效。POD_INFO 含多个端点时，使用 PREFILL_RANK_WARMUP_URL 指定其中的 Prefill 端点。
+
+### 稳态性能测试
+
+在使用的完整配置文件中设置：
+
+```bash
+export PERF_SUMMARIZER=stable_stage
+```
+
+随后照常运行 `bash run_benchmark.sh ./config.env`。不需要修改原生目录的 `config.py`；固定并发和摸高主测都会采用稳态统计。默认值仍为 `default_perf`，不同服务的配置可以分别选择。
+
+稳态模式只改变指标的统计窗口，不自动增加请求数，也不启用持续压测。完整请求的执行情况仍单独核对；CSV 中的请求数、延迟及吞吐来自选中的稳态子集。前缀准备使用普通统计，避免用少量准备请求寻找稳态；精度评分保持原流程。没有形成有效稳态时，该轮不会作为有效结果或摸高通过点。详细口径见[稳态统计](automation/README.md#稳态统计)。
 
 ## 多个服务并行测试
 

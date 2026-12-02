@@ -322,7 +322,8 @@ class Worker:
         scene = getattr(self, 'current_scene', {})
         context = dict(test_index=getattr(self, 'index', 0),
                        planned_tests=len(getattr(self, 'plan', {}).get('planned_scenarios', [])),
-                       run_kind=getattr(self, 'current_kind', ''))
+                       run_kind=getattr(self, 'current_kind', ''),
+                       perf_summarizer=self.values['PERF_SUMMARIZER'])
         for source, target in (('input_len', 'configured_input_len'),
                                ('output_len', 'configured_output_len'),
                                ('request_rate', 'request_rate'),
@@ -473,12 +474,13 @@ class Worker:
             'print(json.loads(u)["url"].removeprefix("file://") if u else str(d.locate_file("")))']).decode().strip()
         cfg = dict(DATASET_PATH='/workspace/aisbench_dataset', WORK_PATH=self.work_path,
                    MODEL_NAME=self.values['MODEL_NAME'], MODEL_PATH='/workspace/model', HOST_IP=self.values['HOST_IP'],
-                   HOST_PORT=self.values['HOST_PORT'], DEFAULT_PERFORMANCE_TEST='default_perf', OUTPUT_DIR=CONTAINER_OUTPUT,
+                   HOST_PORT=self.values['HOST_PORT'], DEFAULT_PERFORMANCE_TEST=self.values['PERF_SUMMARIZER'], OUTPUT_DIR=CONTAINER_OUTPUT,
                    POD_INFO=[s.strip() for s in self.values['POD_INFO'].split(',') if s.strip()],
                    API_KEY=self.values['API_KEY'], URL=self.values['API_URL'])
         rank_warmup_url = self.values.get('PREFILL_RANK_WARMUP_URL', '').strip()
-        if rank_warmup_url:
-            cfg['PREFILL_RANK_WARMUP_URL'] = rank_warmup_url
+        # An explicit empty value disables the extra step even if the selected
+        # native source later adds a nonempty configuration example.
+        cfg['PREFILL_RANK_WARMUP_URL'] = rank_warmup_url
         program = ('import json,pathlib,re\n' + f'p=pathlib.Path({CONTAINER_NATIVE!r})/"config.py"\n'
                    + f'values=json.loads({json.dumps(cfg, ensure_ascii=False)!r})\n'
                    + 'text=p.read_text(encoding="utf-8")\nfor key,value in values.items():\n'
@@ -486,7 +488,8 @@ class Worker:
                    + ' text,n=re.subn(r"^"+re.escape(key)+r"\\s*=.*$",lambda m:replacement,text,flags=re.M)\n'
                    + ' if not n:text+="\\n"+replacement+"\\n"\np.write_text(text,encoding="utf-8")\n')
         self.checked(['exec', '-i', self.container_id, 'python3', '-'], input_bytes=program.encode())
-        self.log('runtime_config', '容器运行配置已生成，认证值不写入人类摘要', work_path=self.work_path)
+        self.log('runtime_config', '容器运行配置已生成；性能统计模式=' + self.values['PERF_SUMMARIZER'],
+                 work_path=self.work_path, perf_summarizer=self.values['PERF_SUMMARIZER'])
 
     def host_path(self, value):
         prefix = CONTAINER_OUTPUT + '/'
@@ -660,7 +663,8 @@ class Worker:
         evidence = self.result / ('fixed_' + str(self.index))
         self.current_evidence = evidence
         validate_output_path(evidence, NATIVE_ROOTS)
-        self.log('fixed_start', f"固定测试：配置并发={scene['concurrency']}，每主测请求={scene['data_num']}，输出配置={scene['output_len']}",
+        self.log('fixed_start', f"固定测试：配置并发={scene['concurrency']}，每主测请求={scene['data_num']}，输出配置={scene['output_len']}；"
+                 + ('精度评分，不使用性能统计模式' if scene['accuracy'] else '性能统计模式=' + self.values['PERF_SUMMARIZER']),
             request_rate=scene['request_rate'], test_type=scene['test_type'], accuracy=scene['accuracy'])
         self.cache_metrics_plan(scene)
         rc = self.run_container(['python3', CONTAINER_AUTOMATION + '/aisbench_execution.py', '--native-root', CONTAINER_NATIVE,
@@ -711,7 +715,7 @@ class Worker:
         tolerance = float(scene.get('slo_tolerance', 0))
         self.log('peak_start', f"摸高：初始{scene['min_cc']}..{scene['max_cc']}，首轮取区间中点；"
                  f"基础阈值TTFT≤{scene['ttft']}s、TPOT≤{scene['tpot']}ms；"
-                 f"SLO容差={tolerance:.1%}；硬顶={self.values['PEAK_HARD_CAP']}",
+                 f"SLO容差={tolerance:.1%}；硬顶={self.values['PEAK_HARD_CAP']}；性能统计模式={self.values['PERF_SUMMARIZER']}",
                  confirm_runs=scene.get('peak_confirm_runs'),
                  confirm_min_requests=scene.get('peak_confirm_min_requests'))
         self.cache_metrics_plan(scene)
