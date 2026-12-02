@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aisbench_artifact_archive import write_archive_manifest
-from aisbench_result_adapter import invalid_result_reason, read_last_result, normalize_scope_row, selected_measurement
+from aisbench_result_adapter import invalid_result_reason, read_last_result, normalize_scope_row, selected_measurement, validate_stable_scope
 from aisbench_execution import execute_native, atomic_json, request_count_file
 sys.dont_write_bytecode = True
 
@@ -790,6 +790,26 @@ def build_run_command(config: RunnerConfig, case: SearchCase, concurrency: int, 
     return command
 
 
+def confirmation_request_counts(scope, row):
+    """Count completed requests separately from the selected SLO sample."""
+    if scope.get("measurement_stage", "total") == "stable":
+        # Re-read the original full-run details; a stable sample or unchecked
+        # report metadata must never stand in for completed logical requests.
+        counts = validate_stable_scope(scope)
+        values = [counts.get(name) for name in ("success", "failed", "total")]
+    else:
+        counts = scope.get("counts", {})
+        values = [counts.get("success", scope.get("success_requests", "")),
+                  counts.get("failed", scope.get("failed_requests", "")), row.get("total_req", "")]
+    if any(isinstance(value, bool) for value in values):
+        raise ValueError("confirmation request counters must be integers")
+    success, failed, total = [parse_metric_float(value) for value in values]
+    if (any(value is None or value < 0 or value != int(value) for value in (success, failed, total))
+            or success + failed != total):
+        raise ValueError("confirmation scope lacks reconciled actual completed request counters")
+    return int(success), int(failed), int(total)
+
+
 def run_single_evaluation(
     case: SearchCase, config: RunnerConfig, case_dir: Path, sequence_id: int,
     concurrency: int, logger: logging.Logger, profile: str = "explore", timeout=None,
@@ -817,19 +837,15 @@ def run_single_evaluation(
             except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
                 raw, invalid = {}, 'original scope CSV unavailable: ' + str(error)
             if profile == "confirm" and case.confirm_min_requests > 0:
-                counts = scope.get("counts", {})
-                success = parse_metric_float(counts.get("success", scope.get("success_requests", "")))
-                failed = parse_metric_float(counts.get("failed", scope.get("failed_requests", "")))
-                total = parse_metric_float(raw.get("total_req", ""))
-                if (success is None or failed is None or total is None or
-                        any(value < 0 or value != int(value) for value in (success, failed, total)) or
-                        success + failed != total):
-                    invalid = "confirmation scope lacks reconciled actual completed request counters: " + scope.get("scope_id", "unknown")
-                elif total < case.confirm_min_requests:
-                    invalid = ("confirmation scope " + scope.get("scope_id", "unknown")
-                               + " completed " + str(int(total)) + " requests, below confirm_min_requests="
-                               + str(case.confirm_min_requests)
-                               + "; provide a larger explicit dataset or lower the configured confirmation minimum")
+                try:
+                    _, _, total = confirmation_request_counts(scope, raw)
+                    if total < case.confirm_min_requests:
+                        invalid = ("confirmation scope " + scope.get("scope_id", "unknown")
+                                   + " completed " + str(total) + " requests, below confirm_min_requests="
+                                   + str(case.confirm_min_requests)
+                                   + "; provide a larger explicit dataset or lower the configured confirmation minimum")
+                except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+                    invalid = "confirmation request evidence invalid: " + str(error)
             if invalid:
                 scope.update(metric_state="INVALID", metric_reason=invalid)
             else:
@@ -1030,10 +1046,11 @@ class PeakSearcher:
                 selected_scope_id=scope.get("scope_id"), scopes=result.scopes), Path(result.run_dir))
             if not selected or invalid_result_reason(row, (self.config.ttft_column, self.config.tpot_column)):
                 return False
+            try:
+                success, failed, total = confirmation_request_counts(scope, row)
+            except (OSError, ValueError, TypeError, KeyError, csv.Error):
+                return False
             counts = scope.get("counts", {})
-            success = parse_metric_float(counts.get("success", scope.get("success_requests", "")))
-            failed = parse_metric_float(counts.get("failed", scope.get("failed_requests", "")))
-            total = parse_metric_float(row.get("total_req", ""))
             # A cancelled/interrupted request is not ordinary repeat noise.
             # Missing cancellation counters are inferable as zero only from a
             # complete success+failure total; every explicit alias must be a
@@ -1509,9 +1526,26 @@ class PeakSearcher:
                        key=lambda item: item.concurrency, default=None)
         confirmed = self._best_confirmed()
         scopes = [scope for item in self.history for scope in item.scopes]
+        completed = []
+        for scope in scopes:
+            stage = scope.get("measurement_stage", "total")
+            if stage == "total":
+                completed.append(scope)
+                continue
+            full = scope.get("full_counts")
+            if (stage != "stable" or not isinstance(full, dict) or full.get("verified") is not True
+                    or any(type(full.get(key)) is not int or full[key] < 0
+                           for key in ("success", "failed", "total", "cancelled"))):
+                completed.append({})
+                continue
+            try:
+                success, failed, _ = confirmation_request_counts(scope, {})
+                completed.append(dict(success_requests=success, failed_requests=failed))
+            except (OSError, ValueError, TypeError, KeyError, csv.Error):
+                completed.append({})
         def complete_sum(key):
-            values = [scope.get(key) for scope in scopes]
-            return sum(values) if values and all(isinstance(value, int) for value in values) else None
+            values = [counts.get(key) for counts in completed]
+            return sum(values) if values and all(type(value) is int and value >= 0 for value in values) else None
         return dict(
             algorithm="window-bisection-fresh-confirmation-v2",
             termination=self.termination, reason=self.reason,
@@ -1541,6 +1575,8 @@ class PeakSearcher:
             prefix_scope_count=sum(scope.get("phase") == "prefix" for scope in scopes),
             success_requests=complete_sum("success_requests"),
             failed_requests=complete_sum("failed_requests"),
+            count_basis=("All completed native prefix and main logical requests; stable scopes use verified full_counts, "
+                         "total scopes use completed counters; additional directed prefill warmup requests are counted separately."),
             attempts=None,
             settings=dict({name: getattr(self.case, name) for name in PEAK_SETTINGS}, slo_tolerance=self.case.slo_tolerance),
         )

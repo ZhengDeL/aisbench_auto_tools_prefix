@@ -1,6 +1,6 @@
 # AISBench 自动化压测工具
 
-版本：[v2026.12.02](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.02) · 发布分支：`release/v2026.12.02`
+版本：[v2026.12.03](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.03) · 发布分支：`release/v2026.12.03`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
@@ -10,6 +10,8 @@
 
 本次发布主要修复稳态统计、定向预热、缓存指标和失败结果索引：
 
+此补丁进一步修正零有效共享前缀的额外预热、指标文本空白兼容、稳态确认与累计请求计数，以及复用工具容器的旧源码残留。
+
 - 通过配置选择全程或稳态统计，分别核对全量请求和稳态样本；没有有效稳态时明确报错。
 - 缓存计数按目标模型和 rank 隔离，queries 与 hits 使用同一次响应，避免跨模型串值及采样不一致。
 - 定向预热分别报告路由验证、缓存验证和额外请求数，校验不通过时停止该轮。
@@ -18,7 +20,7 @@
 ## 获取版本
 
 ```bash
-git clone --branch v2026.12.02 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+git clone --branch v2026.12.03 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
 cd aisbench_auto_tools_prefix
 ```
 
@@ -81,6 +83,8 @@ bash run_benchmark.sh ./config.env
 ### 严格冷缓存场景
 
 在生成普通性能数据的 0% 前缀场景中，可设置 "strict_cold_cache" 为 true，并通过 run_benchmark.sh 启动。每条输入带有唯一前缀，每轮使用独立的 cache_salt。工具根据 Prefill 的主测增量判定冷缓存，缺少查询证据或出现命中时该轮无效。POD_INFO 含多个端点时，使用 PREFILL_RANK_WARMUP_URL 指定其中的 Prefill 端点。
+
+`dataset_type=prefix_cache`、`repeat_rate=0`、`prefix_test=true` 是另一种合法组合：原生仍执行前缀准备和主测；没有有效共享前缀时，额外定向预热记为 `not_applicable`，发送 0 条额外请求。共享比例为 0 不等于清空服务缓存，也不保证实测命中率为 0。工具不会自动调用 `reset_prefix_cache`；手动清理的顺序及返回值说明见[缓存清理](automation/README.md#手动清理缓存)。
 
 ### 稳态性能测试
 
@@ -172,6 +176,6 @@ bash run_benchmark.sh --console summary ./service.env
 
 ## 本版验证范围
 
-本版已在 Linux/aarch64、宿主机 Python 3.9 和默认镜像 Python 3.11 环境验证。完成 68 项稳态、预热、缓存及输出回归，88 项日志和进程检查，以及镜像内 8 项原生单元测试。真实模型测试覆盖全程与稳态统计、前缀准备、定向预热、严格冷缓存、自定义输出、无稳态及错误 DP 的拒绝行为；汇总字段与原始 CSV、JSON、请求明细和缓存计数分别核对，原生日志片段按字节核对。
+本补丁已在 Linux/aarch64、宿主机 Python 3.9 和默认镜像 Python 3.11 环境验证。完成 116 项稳态、预热、缓存、输出与汇总回归，88 项日志和进程检查；独立的上游 PR #34 在镜像内完成 36 项回归。真实模型测试覆盖 0% 和极小共享前缀、全程与稳态统计、默认 100 请求确认下限及累计计数；CSV 与原始结果、请求明细、缓存计数分别核对，原生日志片段按字节核对。定向预热、严格冷缓存、自定义输出等既有实测证据继续保留。
 
-本轮真实测试采用输入 128–2048、输出 16–64 token，并发 1–5；摸高实测仅验证硬顶 1 的探索及确认流程，没有进行服务容量、P99 SLA 或长期压力验收。Python 3.7 完成语法兼容检查，未运行 3.7 解释器实测。测试和审计材料由维护者本地保留。
+本次补丁实测配置输入 128 或 512、输出 8 或 16 token，并发 1；前一版验证范围为输入 128–2048、输出 16–64、并发 1–5。摸高实测仅验证硬顶 1 的探索及确认流程，没有进行服务容量、P99 SLA 或长期压力验收。Python 3.7 完成语法兼容检查，未运行 3.7 解释器实测。原生生成器另有[长度预算边界](automation/README.md#原生生成器的长度边界)，尚未修复，不能将本轮通过扩大到所有参数组合。测试和审计材料由维护者本地保留。

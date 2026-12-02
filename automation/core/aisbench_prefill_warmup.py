@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-_METRIC = re.compile(r'^vllm:(prefix_cache_(?:queries|hits)_total|cache_config_info)\{([^}]*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
+_METRIC = re.compile(r'^vllm:(prefix_cache_(?:queries|hits)_total|cache_config_info)\s*\{([^}]*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
 _LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\n"])*)"\s*(?:,|$)')
 
 
@@ -182,20 +182,25 @@ def warm_prefill_ranks(url, dataset, model, dp, *, api_key="", enable_thinking=F
         raise ValueError("Rank warmup dp must be a positive integer")
     if not isinstance(model, str) or not model:
         raise ValueError("Rank warmup needs the actual model alias")
-    prefixes, seen = [], set()
+    prefixes, seen, empty_prefixes = [], set(), 0
     with Path(dataset).open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 continue
             row = json.loads(line)
             prefix = row.get("question") if isinstance(row, dict) else None
-            if not isinstance(prefix, str) or not prefix:
-                raise ValueError("Rank warmup requires non-empty GSM8K prefix questions")
+            if not isinstance(prefix, str):
+                raise ValueError("Rank warmup requires string GSM8K prefix questions")
+            if prefix == "":
+                empty_prefixes += 1
+                continue
             if prefix not in seen:
                 prefixes.append(prefix)
                 seen.add(prefix)
-    if not prefixes:
+    if not prefixes and not empty_prefixes:
         raise ValueError("Rank warmup requires non-empty GSM8K prefix questions")
+    if prefixes and empty_prefixes:
+        raise ValueError("Rank warmup cannot mix empty and non-empty prefix questions")
 
     auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     requests = {"initial": 0, "verification": 0, "total": 0}
@@ -204,6 +209,12 @@ def warm_prefill_ranks(url, dataset, model, dp, *, api_key="", enable_thinking=F
               "route_verified": False, "cache_verification": {"state": "unavailable", "reason": "preparation has not completed"},
               "requests": requests, "max_concurrency": min(2, dp),
               "request_kind": "directed_generation_attempts", "concurrency_basis": "client executor limit", "prefixes": results}
+    if not prefixes:
+        # Zero effective shared tokens need no directed preparation. The native
+        # prefix/main calls remain intact; neither routing nor cache is proven.
+        report.update(state="not_applicable", reason="generated shared prefixes are empty", max_concurrency=0,
+                      cache_verification={"state": "not_applicable", "reason": "no shared prefix tokens to prepare"})
+        return report
 
     def send(body, requested, phase):
         try:

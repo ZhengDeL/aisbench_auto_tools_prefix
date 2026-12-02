@@ -746,7 +746,7 @@ class _CacheMetricsCapture:
     counter_names = ('normal_queries', 'external_queries', 'normal_hits', 'external_hits')
     metric_names = frozenset('vllm:' + prefix + 'prefix_cache_' + kind + '_total'
                              for prefix in ('', 'external_') for kind in ('queries', 'hits'))
-    metric_line = re.compile(r'^([^{}\s]+)\{(.*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
+    metric_line = re.compile(r'^([^{}\s]+)\s*\{(.*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
     metric_label = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\n"])*)"\s*(?:,|$)')
 
     def __init__(self, namespace, evidence_dir, scopes=None):
@@ -1229,7 +1229,10 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
                     raise
                 controller.report['prefill_rank_warmup'] = warmup
                 controller.save()
-                console_message(f"Prefill warmup verified routing to {len(warmup['ranks'])}/{namespace['dp']} DP ranks")
+                if warmup['state'] == 'pass':
+                    console_message(f"Prefill warmup verified routing to {len(warmup['ranks'])}/{namespace['dp']} DP ranks")
+                else:
+                    console_message("Prefill directed warmup skipped: generated shared prefixes are empty; extra requests=0")
                 return prepared
 
             namespace['generate_test_dataset'] = prepare_dataset

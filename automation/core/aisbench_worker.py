@@ -440,8 +440,8 @@ class Worker:
         self.runtime(False)
         details = self.assert_container_ready()
         self.log('container_ready', '专用工具容器已就绪', container_id=self.container_id, image_id=details.get('Image'))
-        self.checked(['exec', self.container_id, 'mkdir', '-p', CONTAINER_NATIVE, CONTAINER_AUTOMATION, '/workspace/aisbench_dataset'])
         self.copy_sources()
+        self.checked(['exec', self.container_id, 'mkdir', '-p', '/workspace/aisbench_dataset'])
         self.write_runtime_config()
 
     def copy_sources(self):
@@ -463,9 +463,40 @@ class Worker:
                 for path in sorted(AUTOMATION_ROOT.glob('*.py')):
                     if not path.name.startswith(('test_', 'validate_')):
                         output.add(path, arcname='automation/' + path.name, recursive=False)
-            self.checked(['cp', str(archive), self.container_id + ':/workspace/runtime/source.tar'])
-            self.checked(['exec', self.container_id, 'tar', '-xf', '/workspace/runtime/source.tar', '-C', '/workspace/runtime'])
-            self.checked(['exec', self.container_id, 'rm', '/workspace/runtime/source.tar'])
+            # Reused tool containers must not retain modules removed from the
+            # current source. Validate every ancestor and both fixed targets
+            # before deleting either; rmtree never follows descendant links.
+            runtime = CONTAINER_NATIVE.rsplit('/', 1)[0]
+            replace_sources = (
+                'import pathlib,shutil,stat,sys,tarfile\n'
+                f'root=pathlib.Path({runtime!r})\n'
+                'targets=[root/"native",root/"automation"];archive=root/"source.tar"\n'
+                'for path in [*reversed(root.parents),root,*targets,archive]:\n'
+                ' try:info=path.lstat()\n'
+                ' except FileNotFoundError:continue\n'
+                ' expected=stat.S_ISREG if path==archive else stat.S_ISDIR\n'
+                ' if stat.S_ISLNK(info.st_mode) or not expected(info.st_mode):\n'
+                '  raise RuntimeError("unsafe runtime source path: "+str(path))\n'
+                'if sys.argv[1]=="check":\n'
+                ' root.mkdir(parents=True,exist_ok=True)\n'
+                'else:\n'
+                ' with tarfile.open(archive) as bundle:\n'
+                '  members=bundle.getmembers()\n'
+                '  for member in members:\n'
+                '   parts=pathlib.PurePosixPath(member.name).parts\n'
+                '   if (not parts or parts[0] not in {"native","automation"}\n'
+                '       or ".." in parts or "\\\\" in member.name\n'
+                '       or not (member.isfile() or member.isdir())):\n'
+                '    raise RuntimeError("unsafe runtime source archive member")\n'
+                '  for target in targets:\n'
+                '   if target.exists():shutil.rmtree(target)\n'
+                '  bundle.extractall(root,members=members)\n'
+                ' archive.unlink()\n')
+            self.assert_container_ready()
+            self.checked(['exec', self.container_id, 'python3', '-c', replace_sources, 'check'])
+            self.checked(['cp', str(archive), self.container_id + ':' + runtime + '/source.tar'])
+            self.assert_container_ready()
+            self.checked(['exec', self.container_id, 'python3', '-c', replace_sources, 'replace'])
         self.log('source_copied', '源码已复制到容器运行副本，宿主机原生目录仅供读取')
 
     def write_runtime_config(self):

@@ -1883,10 +1883,6 @@ def _supervise(script: Path, arguments: list[str], batch_path: Path, batch_id: s
                             job.state = "failed" if cleaned else "cleanup_failed"
                         else:
                             job.state = "success" if returncode == 0 else "failed"
-                        terminate_process(job.process)
-                        if not complete:
-                            cleaned = stop_owned_container(job)
-                            job.state = "failed" if cleaned else "cleanup_failed"
                         finish_job(job, job.state, returncode)
                         outcomes = runtime.get("outcome_counts") or {}
                         unsuccessful = runtime.get("non_success_scenarios") or []
