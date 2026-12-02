@@ -1,12 +1,28 @@
 # AISBench 自动化压测工具
 
-版本：v2026.11.13
+版本：[v2026.12.02](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.02) · 发布分支：`release/v2026.12.02`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
 原生仓保留在 `aisbench_auto_tools_prefix/`，自动化代码位于 `automation/`。运行时使用原生代码副本，配置、缓存和结果均写在原生目录之外，便于后续同步上游。
 
 原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
+
+本次发布主要修复稳态统计、定向预热、缓存指标和失败结果索引：
+
+- 通过配置选择全程或稳态统计，分别核对全量请求和稳态样本；没有有效稳态时明确报错。
+- 缓存计数按目标模型和 rank 隔离，queries 与 hits 使用同一次响应，避免跨模型串值及采样不一致。
+- 定向预热分别报告路由验证、缓存验证和额外请求数，校验不通过时停止该轮。
+- 配置加载失败也保留批次状态、失败索引和日志；自定义输出目录可从索引定位。
+
+## 获取版本
+
+```bash
+git clone --branch v2026.12.02 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+cd aisbench_auto_tools_prefix
+```
+
+该命令获取发布标签对应的固定源码。已有部署请先保留自己的配置和结果；发布新版本不会自动更新服务器上的旧目录或容器。
 
 ## 运行条件
 
@@ -31,9 +47,11 @@ ghcr.io/aisbench/aisbench_benchmark:v3.1-20261013-master-openeuler24.03-py311
 | `MODEL_NAME` | 服务提供的模型名称或别名 |
 | `MODEL_HOST_PATH` | 压测主机上的模型 tokenizer 目录 |
 | `HOST_IP`、`HOST_PORT` | 模型服务地址和端口 |
+| `API_URL`、`API_KEY` | 可选的服务基址和鉴权；网关带路径时填写基址，示例见下文 |
 | `NPU_NUM` | 吞吐归一化使用的卡数或 NPU 芯片数，报告时注明口径 |
 | `POD_INFO` | 可选的后端缓存计数端点；为空时不采集，不自动使用模型服务端口 |
 | `PERF_SUMMARIZER` | 性能统计模式：`default_perf` 为全程统计，`stable_stage` 为稳态统计 |
+| `PREFILL_RANK_WARMUP_URL` | 可选的直连 Prefill 预热入口；不需要定向预热时留空 |
 | `SCENARIOS_JSON` | 输入长度、输出长度、并发、摸高阈值等测试场景 |
 
 仓库中的地址、模型名和路径均为示例，使用前应填写实际值。默认 `config.env` 包含两组 64K 输入场景、固定并发和摸高。首次检查流程时，建议先编辑小规模示例：
@@ -118,7 +136,7 @@ outputs/default/<批次号>/
     └── qwen__<模型名>/...
 ```
 
-每组有自己的 CSV 和日志；批次汇总保留任务、模型、服务和原始文件位置，不将不同服务的吞吐相加或延迟平均。自定义输出目录时，以 `batch_results.json` 和任务 `result_index.json` 中的路径为准。
+每组有自己的 CSV 和日志；批次汇总保留任务、模型、服务和原始文件位置，不将不同服务的吞吐相加或延迟平均。设置 `HOST_OUTPUT_DIR` 后，任务数据写入指定目录，批次索引和 API 日志仍在根目录的 `outputs/default/<批次号>/`；从 `batch_results.json` 和任务 `result_index.json` 查看实际数据路径。原生目录下的 `outputs/` 不是自动化入口的结果位置。
 
 固定测试的 `passed` 表示执行及适用的数据完整性检查通过，不代表满足摸高 SLO。摸高在给定的初始 `min..max` 内先测整数中点并二分，不预先倍增，也不假定上界已经失败。`PEAK_HARD_CAP=0` 时，实测初始上界通过后进入新窗口 `(max, 2×max]`，仍先测中点；例如 200 通过后先测 300，不直接跳到 400。`PEAK_HARD_CAP=1` 则在配置上界封顶；`min` 是可向 `floor` 下探的软下界。详见 [摸高算法](automation/README.md#摸高算法与终态)。
 
@@ -151,3 +169,9 @@ bash run_benchmark.sh --console summary ./service.env
 日常调整服务和测试场景只需修改配置。新增功能时修改 `automation/core/` 中对应模块；原生目录只随选定源提交同步更新，方法见 [更新原生仓](automation/README.md#更新原生仓)。本项目自动化模块的开发回归测试、发布检查工具和 CI 配置保留在维护者本地；原生子树保留所选提交自带的全部文件。
 
 更换镜像、上游或模型后，应重新检查请求参数、运行流程，并将 CSV 与对应原始结果核对。运行模块保留结果核对入口，使用方法见 [验证与发布](automation/README.md#验证与发布)。
+
+## 本版验证范围
+
+本版已在 Linux/aarch64、宿主机 Python 3.9 和默认镜像 Python 3.11 环境验证。完成 68 项稳态、预热、缓存及输出回归，88 项日志和进程检查，以及镜像内 8 项原生单元测试。真实模型测试覆盖全程与稳态统计、前缀准备、定向预热、严格冷缓存、自定义输出、无稳态及错误 DP 的拒绝行为；汇总字段与原始 CSV、JSON、请求明细和缓存计数分别核对，原生日志片段按字节核对。
+
+本轮真实测试采用输入 128–2048、输出 16–64 token，并发 1–5；摸高实测仅验证硬顶 1 的探索及确认流程，没有进行服务容量、P99 SLA 或长期压力验收。Python 3.7 完成语法兼容检查，未运行 3.7 解释器实测。测试和审计材料由维护者本地保留。

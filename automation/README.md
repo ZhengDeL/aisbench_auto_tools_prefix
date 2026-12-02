@@ -1,6 +1,6 @@
 # AISBench 自动化使用与维护
 
-本说明对应 v2026.11.13，介绍配置、运行、结果判读和维护方法。日常启动入口和默认配置均在仓库根目录：`run_benchmark.sh`、`config.env`。说明中的示例和检查命令不代表对应环境已经完成验收。
+本说明对应 v2026.12.02，介绍配置、运行、结果判读和维护方法。日常启动入口和默认配置均在仓库根目录：`run_benchmark.sh`、`config.env`。本版变更与实际验证范围见[根目录 README](../README.md)；说明中的示例和检查命令不代表对应环境已经完成验收。
 
 ## 目录与修改位置
 
@@ -13,6 +13,7 @@
 | `automation/core/aisbench_configuration.py` | 公开参数默认值、参数校验、场景展开和执行计划 |
 | `automation/core/aisbench_worker.py` | 单任务容器准备、原生源码副本配置、固定轮次与摸高调用 |
 | `automation/core/aisbench_execution.py` | 一次实际执行及请求/结果作用域判定 |
+| `automation/core/aisbench_prefill_warmup.py` | 单入口可见 rank 的定向前缀准备、路由和缓存验证 |
 | `automation/core/aisbench_perf_matrix.py` | 摸高搜索、复测、预算及终态 |
 | `automation/core/aisbench_perf_matrix_config.py` | 正常摸高和独立摸高入口共用的默认配置接口 |
 | `automation/core/aisbench_result_adapter.py` | 按表头读取原生结果、23 列投影、单位及适用性校验 |
@@ -135,9 +136,11 @@ bash run_benchmark.sh automation/examples/test_a.env automation/examples/test_b.
 
 `NPU_NUM` 是归一化吞吐分母，不自动发现硬件。按物理卡报告就填物理卡数，按芯片报告就填芯片数，并在报告注明。A3 一张物理卡含两颗 NPU 芯片，两种分母的结果不同。
 
-`POD_INFO` 是可选的后端缓存计数端点列表，例如 `192.168.1.10:9081,192.168.1.11:9081`。为空时不采集缓存计数，前缀准备和主测照常执行，也不会猜测模型服务的 `/metrics` 地址。需要采集时应填写实际提供计数的后端地址；如果后端与推理服务共用端口，也应显式填写。其数量不自动设置 `dp`；指标端点共享时，缓存计数也可能包含其他流量。
+`POD_INFO` 是后端缓存计数端点列表，例如 `192.168.1.10:9081,192.168.1.11:9081`。普通前缀测试可留空：不采集缓存计数，前缀准备和主测照常执行，也不会猜测模型服务的 `/metrics` 地址；严格冷缓存场景则必须提供 Prefill 计数端点。需要采集时应填写实际提供计数的后端地址；如果后端与推理服务共用端口，也应显式填写。其数量不自动设置 `dp`；指标端点共享时，缓存计数也可能包含其他流量。
 
-`PREFILL_RANK_WARMUP_URL` 是可选的定向前缀准备入口，默认留空，不增加请求。只有 `dataset_type=prefix_cache`、`prefix_test=true` 的性能用例使用它；普通性能和精度用例不使用。需要时可设置 `export PREFILL_RANK_WARMUP_URL="http://192.168.1.10:8367"`，端口按实际部署填写。该地址必须直接提供 `/v1/chat/completions` 和 `/metrics`，不填写网关路径或完整聊天路径。
+`PREFILL_RANK_WARMUP_URL` 默认留空。用于定向前缀准备时，仅在 `dataset_type=prefix_cache`、`prefix_test=true` 的性能用例中增加准备请求；普通性能和精度用例不会因此暖身。需要时可设置 `export PREFILL_RANK_WARMUP_URL="http://192.168.1.10:8367"`，端口按实际部署填写。定向准备入口必须直接提供 `/v1/chat/completions` 和 `/metrics`，不填写网关路径或完整聊天路径。
+
+在 `strict_cold_cache=true` 的普通性能场景中，该参数还有一个用途：从 `POD_INFO` 中明确选择用于冷缓存判定的 Prefill 端点，地址的主机和端口必须与其中一项一致。只有一个 `POD_INFO` 端点时可省略；多个端点时需指定。这只选择指标来源，不发送定向暖身请求。严格冷缓存场景要求生成的 `normal` 数据、`repeat_rate=0`，不能与前缀准备、精度评分或显式外部数据集组合。
 
 这里的 `dp` 是**这一个入口实际可见的引擎 rank 数**，不是 NPU 数、其他 Prefill 端口的 rank 数，也不是整套 P/D 集群的 DP 总数。工具先检查该端口的目标模型 query/hit 计数，再按 `X-data-parallel-rank` 发送同一份生成前缀；rank 数不符时，在发出定向推理请求前停止。例如某直连端口只暴露 engine 0，即使另一端口暴露 engine 1，这一个地址也只能按 `dp=1` 验证。只做转发、不能提供相应 rank 计数的 Proxy 不适合作为此地址。
 
@@ -190,6 +193,8 @@ ID 未知、身份不符、原容器仍运行、Docker 不可达或记录损坏�
 `peak_min_cc` 是初始区间的软下界，不是固定的首个测量点。初始区间内未找到通过点，或临界候选确认失败后仍需向下寻找稳定点时，允许继续下探到 `peak_floor_cc`；`floor` 才是不可越过的硬底。
 
 TTFT 基础阈值用**秒**，TPOT 基础阈值用**毫秒**，从 CSV 的毫秒值换算后比较。可选 `PEAK_SLO_TOLERANCE` 默认 `0.0`，场景 `peak_slo_tolerance` 优先；独立 CLI 为 `--slo-tolerance`，未指定时继承所选 case。容差是有限的 `0..1` 比例，`0.05` 表示 5%，默认关闭，需要用户显式启用。
+
+根入口默认比较 `TTFT avg`、`TPOT avg`。`PERF_SUMMARIZER=stable_stage` 只改变统计窗口，不会把 SLO 改为 P99；23 列 CSV 中的分位字段仍为 P90。
 
 每个已启用的 SLO 项按 `有效上限 = 基础阈值 × (1 + 容差)` 判断，基准是配置的阈值，不是某次测量中的较好结果。例如基础 TTFT 15 秒、TPOT 60 毫秒，容差 5% 时有效上限分别为 15.75 秒、63 毫秒。对一轮有效测量区分：
 
@@ -309,7 +314,9 @@ scenario,current_time,input_len,output_len,total_req,max_cc,cc,rr,TTFT avg,TTFT 
 
 原生 normal 分支按 `repeat` 重复执行，每次 main 作用域分别保留；固定汇总选择该次执行最后一个 main，摸高选中行还绑定确认试验及其具体 main。当前原生 prefix_cache 分支忽略 `repeat`：`prefix_test=true` 只执行一次前缀准备和一次主测，`false` 只执行一次主测。例如 `repeat=2`、主测 16 条、`dp=1`、`prefix_num=2` 且启用前缀准备时，实际是准备 2 条加主测 16 条，不是两轮主测。
 
-汇总的 `total_req`、时长与吞吐来自选中的单个 main 作用域，不是所有 repeat 的总计。前缀准备作用域独立保留，不计入主测汇总。`repeat_rate` 是配置的重复比例，不是实测缓存命中率。仅在启用前缀准备且显式配置 `POD_INFO` 时采集缓存计数；未配置、采集成功和采集不可用分别记录，不把主测请求通过当成缓存指标采集通过。配置后发生的原生请求错误仍完整保留。
+汇总的 `total_req`、时长与吞吐来自选中的单个 main 作用域，不是所有 repeat 的总计。前缀准备作用域独立保留，不计入主测汇总。`repeat_rate` 是配置的重复比例，不是实测缓存命中率。启用前缀准备且显式配置 `POD_INFO` 时会采集缓存计数；严格冷缓存普通场景也采集，并要求有效的 Prefill 主测计数证据。未配置、采集成功和采集不可用分别记录，不把主测请求通过当成缓存指标采集通过。配置后发生的原生请求错误仍完整保留。
+
+每次采样对同一端点只请求一次 `/metrics`，normal/external 的 queries 和 hits 均取自这份响应；测试前、后分别采样，不跨两次复用。计数按 `MODEL_NAME` 精确匹配 `model_name`，再按完整的 `engine` 标签归属，其他模型不能覆盖本模型。同模型/rank 重复、缺少目标指标、无效计数或不能由所用原生解析器无损表示的整数，都记为采集不可用，不按零命中处理。原始相关计数行与来源校验信息保留在该轮 `cache_metrics.json`。
 
 计算要求测试前后的 normal/external queries/hits 计数齐全、引擎集合一致，且增量有效；分母为0时比率未定义，不生成实测的 `0%`。多个端点按命中与查询增量分别求和后计算总体比率，不能平均各端点的百分比。缓存计数与全局 `prefill_token_throughput` 是不同指标，不能互相填充；原生缺测占位 `9999` 不作为实测吞吐，正式CSV对应位置留空。
 
@@ -390,7 +397,7 @@ python3 -B automation/core/aisbench_result_validation.py \
 - 配置加载失败、启动异常、容器丢失/替换、日志及磁盘错误、终端断开、取消和停止失败均有明确状态及证据，不碰其他服务。
 - 发布内容、原生文件字节和模式、公开隐私检查、本地回归结果及实机证据对应同一版本；未覆盖项明确列出。
 
-版本以 `v2026.11.13` 注释标签对应的源码为准。更换镜像、上游或被测服务后应重新验证，不能只凭其他环境的检查结果判断当前运行正常。
+版本以 `v2026.12.02` 注释标签对应的源码为准，发布分支为 `release/v2026.12.02`。更换镜像、上游或被测服务后应重新验证，不能只凭其他环境的检查结果判断当前运行正常。
 
 ## 更新原生仓
 
