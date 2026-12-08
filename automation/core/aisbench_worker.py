@@ -757,6 +757,8 @@ class Worker:
             '--slo-tolerance', str(tolerance),
             '--wait-seconds', str(scene['wait']), '--failed-req-limit', self.values['FAILED_REQ_LIMIT'],
             '--npu_num', self.values['NPU_NUM'], '--repeat-rate', scene['repeat_rate'], *scene['extra_args']]
+        if self.values.get('PEAK_SLA_METRIC', 'avg') == 'p90':
+            args.extend(['--ttft-column', 'TTFT P90', '--tpot-column', 'TPOT SLO_P90'])
         for _, (_, field, option) in PEAK_NEW_DEFAULTS.items():
             args.extend(['--' + option, str(scene[field])])
         if self.values['PEAK_HARD_CAP'] == '1':

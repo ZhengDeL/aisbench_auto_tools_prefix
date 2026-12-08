@@ -37,7 +37,7 @@ ENV_DEFAULTS = {
     'DATA_NUM_MULTIPLIER': '4', 'PEAK_MIN_CONCURRENCY': '1',
     'PEAK_MAX_MULTIPLIER': '20', 'PEAK_DATA_MULTIPLIER': '4',
     'PEAK_WAIT_SECONDS': '10', 'PEAK_TTFT_LIMIT': '5', 'PEAK_TPOT_LIMIT': '50',
-    'PEAK_HARD_CAP': '0', 'PEAK_SLO_TOLERANCE': '0.0',
+    'PEAK_HARD_CAP': '0', 'PEAK_SLO_TOLERANCE': '0.0', 'PEAK_SLA_METRIC': 'avg',
     **{name: entry[0] for name, entry in PEAK_NEW_DEFAULTS.items()},
 }
 PUBLIC_ENV_NAMES = tuple(ENV_DEFAULTS)
@@ -123,6 +123,8 @@ def effective_environment(environment: dict[str, str], release_root: Path) -> di
             integer(values[key], key, 0 if key in {'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
     if values['PEAK_HARD_CAP'] not in {'0', '1'}:
         raise ValueError('PEAK_HARD_CAP 必须为0或1')
+    if values['PEAK_SLA_METRIC'] not in {'avg', 'p90'}:
+        raise ValueError('PEAK_SLA_METRIC 必须为 avg 或 p90')
     if values['PERF_SUMMARIZER'] not in {'default_perf', 'stable_stage'}:
         raise ValueError('PERF_SUMMARIZER 必须为 default_perf 或 stable_stage')
     values['PREFILL_RANK_WARMUP_URL'] = prefill_warmup_url(values['PREFILL_RANK_WARMUP_URL'])
