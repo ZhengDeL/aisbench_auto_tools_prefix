@@ -1,6 +1,6 @@
 # AISBench 自动化压测工具
 
-版本：[v2026.12.08](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.08) · 发布分支：`release/v2026.12.08`
+版本：[v2026.12.09](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.09) · 发布分支：`release/v2026.12.09`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
@@ -8,7 +8,7 @@
 
 原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
 
-本版为摸高测试新增可选的 P90 SLA 判定。设置 `PEAK_SLA_METRIC=p90` 后，摸高使用 TTFT 和 TPOT 的 P90 与阈值比较。省略该选项时默认使用均值。
+本版基于 v2026.12.08。摸高的 `PEAK_SLA_METRIC` 支持 `avg`、`p50`、`p75`、`p90`、`p99`，默认使用均值。合并 CSV 在原 29 列之后追加对应主测窗口的 Min、Max、Median（P50）、P75、P90、P99。TTFT 和 TPOT 的 P90 沿用原列，标准性能表共 75 列。每任务的 `all_results.csv` 保留 23 列。
 
 上一版的稳态统计、定向预热、缓存指标和失败结果索引修复随本版保留：
 
@@ -20,7 +20,7 @@
 ## 获取版本
 
 ```bash
-git clone --branch v2026.12.08 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+git clone --branch v2026.12.09 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
 cd aisbench_auto_tools_prefix
 ```
 
@@ -53,7 +53,7 @@ ghcr.io/aisbench/aisbench_benchmark:v3.1-20261013-master-openeuler24.03-py311
 | `NPU_NUM` | 吞吐归一化使用的卡数或 NPU 芯片数，报告时注明口径 |
 | `POD_INFO` | 可选的后端缓存计数端点；为空时不采集，不自动使用模型服务端口 |
 | `PERF_SUMMARIZER` | 性能统计模式：`default_perf` 为全程统计，`stable_stage` 为稳态统计 |
-| `PEAK_SLA_METRIC` | 摸高判定指标：`avg` 为均值（默认），`p90` 为 P90 |
+| `PEAK_SLA_METRIC` | 摸高判定指标可选 `avg`（均值，默认）、`p50`、`p75`、`p90`、`p99` |
 | `PREFILL_RANK_WARMUP_URL` | 可选的直连 Prefill 预热入口；不需要定向预热时留空 |
 | `SCENARIOS_JSON` | 输入长度、输出长度、并发、摸高阈值等测试场景 |
 
@@ -177,7 +177,9 @@ bash run_benchmark.sh --console summary ./service.env
 
 ## 验证范围
 
-P90 改动已在 Linux/aarch64 上使用指定 AISBench 镜像完成并发 1 的流式固定测试、摸高探索和独立确认。探索和确认均记录所选 P90 列。16 条主测请求成功，任务和批次 CSV 已与原始请求数据核对。这次试跑的并发硬上限为 1。
+v2026.12.09 使用历史全程及稳态原生结果回放新增 SLA 与合并 CSV，覆盖固定测试、摸高探索、复测及最终结果。原有列逐项对照，任务 CSV 按字节核对。P50、P75、P99 的 SLA 功能验收使用历史数据回放。
+
+v2026.12.08 的 P90 改动已在 Linux/aarch64 上使用指定 AISBench 镜像完成并发 1 的流式固定测试、摸高探索和独立确认。探索和确认均记录所选 P90 列。16 条主测请求成功，任务和批次 CSV 已与原始请求数据核对。这次试跑的并发硬上限为 1。
 
 v2026.12.03 的既有回归在 Linux/aarch64、宿主机 Python 3.9 和默认镜像 Python 3.11 环境验证。完成 116 项稳态、预热、缓存、输出与汇总回归，88 项日志和进程检查；独立的上游 PR #34 在镜像内完成 36 项回归。真实模型测试覆盖 0% 和极小共享前缀、全程与稳态统计、默认 100 请求确认下限及累计计数；CSV 与原始结果、请求明细、缓存计数分别核对，原生日志片段按字节核对。定向预热、严格冷缓存、自定义输出等既有实测证据继续保留。
 

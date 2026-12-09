@@ -14,7 +14,7 @@ from aisbench_artifact_archive import sanitize_archive_name, path_is_relative_to
 from aisbench_result_adapter import (read_last_result, validate_summary_row, load_scope_index,
                                     normalize_scope_row, scope_counts, ROW_STATES, SUCCESS_STATES,
                                     PEAK_FINAL_STATES, CANONICAL_COLUMNS, PERFORMANCE_COLUMNS,
-                                    validate_stable_scope)
+                                    validate_stable_scope, validate_peak_percentile_selection)
 
 
 CSV_COLUMNS = [
@@ -278,6 +278,7 @@ def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir:
     for key in ("scenario", "current_time", "status"):
         if key not in entry or str(entry[key]) != str(row.get(key, "")):
             raise ValueError("summary row and scope identity differ")
+    best = []
     if row['status'] in PEAK_FINAL_STATES and entry.get('report_file'):
         report_path = resolve(entry['report_file'])
         verify_nearest_manifest(report_path, host_output_dir, verified_manifests)
@@ -346,6 +347,8 @@ def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir:
     if raw_source:
         source_scope['source_csv'] = str(resolve(raw_source))
     source = normalize_scope_row(source_scope, host_output_dir)
+    if best and row['status'] in SUCCESS_STATES:
+        validate_peak_percentile_selection(best[0], selected, source)
     fields = list(CANONICAL_COLUMNS)
     if 'repeat_rate' in source:
         fields.append('repeat_rate')

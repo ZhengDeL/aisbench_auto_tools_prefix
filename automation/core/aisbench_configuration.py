@@ -26,6 +26,13 @@ PEAK_NEW_DEFAULTS = {
     'PEAK_FLOOR_CONCURRENCY': ('1', 'peak_floor_cc', 'floor-concurrency'),
 }
 PEAK_NEW_NAMES = tuple(PEAK_NEW_DEFAULTS)
+PEAK_SLA_COLUMNS = {
+    'avg': ('TTFT avg', 'TPOT avg'),
+    'p50': ('TTFT P50', 'TPOT P50'),
+    'p75': ('TTFT P75', 'TPOT P75'),
+    'p90': ('TTFT P90', 'TPOT SLO_P90'),
+    'p99': ('TTFT P99', 'TPOT P99'),
+}
 ENV_DEFAULTS = {
     'CONTAINER_NAME': '', 'EXPECTED_IMAGE': IMAGE, 'HOST_OUTPUT_DIR': '',
     'MODEL_NAME': 'your-model', 'MODEL_HOST_PATH': '/mnt/models/your-model',
@@ -123,8 +130,8 @@ def effective_environment(environment: dict[str, str], release_root: Path) -> di
             integer(values[key], key, 0 if key in {'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
     if values['PEAK_HARD_CAP'] not in {'0', '1'}:
         raise ValueError('PEAK_HARD_CAP 必须为0或1')
-    if values['PEAK_SLA_METRIC'] not in {'avg', 'p90'}:
-        raise ValueError('PEAK_SLA_METRIC 必须为 avg 或 p90')
+    if values['PEAK_SLA_METRIC'] not in PEAK_SLA_COLUMNS:
+        raise ValueError('PEAK_SLA_METRIC 必须为 ' + '、'.join(PEAK_SLA_COLUMNS))
     if values['PERF_SUMMARIZER'] not in {'default_perf', 'stable_stage'}:
         raise ValueError('PERF_SUMMARIZER 必须为 default_perf 或 stable_stage')
     values['PREFILL_RANK_WARMUP_URL'] = prefill_warmup_url(values['PREFILL_RANK_WARMUP_URL'])

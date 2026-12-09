@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aisbench_artifact_archive import write_archive_manifest
-from aisbench_result_adapter import invalid_result_reason, read_last_result, normalize_scope_row, selected_measurement, validate_stable_scope
+from aisbench_result_adapter import (
+    NATIVE_SLA_COLUMNS, invalid_result_reason, normalize_scope_row, read_last_result, read_sla_percentiles,
+    selected_measurement, validate_stable_scope,
+)
 from aisbench_execution import execute_native, atomic_json, request_count_file
 sys.dont_write_bytecode = True
 
@@ -829,14 +832,21 @@ def run_single_evaluation(
     state, reason = report["state"], report["reason"]
     main_scopes = report["main_scopes"]
     if state == "PASS":
+        columns = (config.ttft_column, config.tpot_column)
+        uses_native_percentile = any(column in NATIVE_SLA_COLUMNS for column in columns)
         outcomes = []
         for scope in main_scopes:
             try:
                 raw = normalize_scope_row(scope, run_dir)
-                invalid = invalid_result_reason(raw, (config.ttft_column, config.tpot_column))
+                percentiles = read_sla_percentiles(scope, run_dir, columns)
+                if percentiles:
+                    scope["sla_percentiles"] = percentiles
+                    raw.update(percentiles["values"])
+                invalid = invalid_result_reason(raw, columns)
             except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
                 raw, invalid = {}, 'original scope CSV unavailable: ' + str(error)
-            if profile == "confirm" and case.confirm_min_requests > 0:
+            if (profile == "confirm" and case.confirm_min_requests > 0
+                    and (not invalid or not uses_native_percentile)):
                 try:
                     _, _, total = confirmation_request_counts(scope, raw)
                     if total < case.confirm_min_requests:

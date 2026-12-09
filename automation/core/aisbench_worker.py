@@ -17,9 +17,10 @@ import tempfile
 import threading
 import time
 import uuid
-from aisbench_configuration import PEAK_NEW_DEFAULTS, build_plan, effective_environment, read_scenarios
+from aisbench_configuration import PEAK_NEW_DEFAULTS, PEAK_SLA_COLUMNS, build_plan, effective_environment, read_scenarios
 from aisbench_logging import REDACTOR, timestamp, validate_output_path, private_binary
-from aisbench_result_adapter import CANONICAL_COLUMNS, SUMMARY_COLUMNS, selected_measurement
+from aisbench_result_adapter import (CANONICAL_COLUMNS, NATIVE_SLA_COLUMNS, SUMMARY_COLUMNS, selected_measurement,
+                                     validate_peak_percentile_selection)
 from aisbench_artifact_archive import write_archive_manifest, path_is_relative_to
 
 AUTOMATION_ROOT = Path(__file__).resolve().parent
@@ -757,8 +758,12 @@ class Worker:
             '--slo-tolerance', str(tolerance),
             '--wait-seconds', str(scene['wait']), '--failed-req-limit', self.values['FAILED_REQ_LIMIT'],
             '--npu_num', self.values['NPU_NUM'], '--repeat-rate', scene['repeat_rate'], *scene['extra_args']]
-        if self.values.get('PEAK_SLA_METRIC', 'avg') == 'p90':
-            args.extend(['--ttft-column', 'TTFT P90', '--tpot-column', 'TPOT SLO_P90'])
+        sla_metric = self.values.get('PEAK_SLA_METRIC', 'avg')
+        sla_columns = PEAK_SLA_COLUMNS[sla_metric]
+        if sla_metric != 'avg':
+            ttft_column, tpot_column = sla_columns
+            args.extend(['--ttft-column', ttft_column, '--tpot-column', tpot_column])
+        uses_native_percentile = sla_columns[0] in NATIVE_SLA_COLUMNS
         for _, (_, field, option) in PEAK_NEW_DEFAULTS.items():
             args.extend(['--' + option, str(scene[field])])
         if self.values['PEAK_HARD_CAP'] == '1':
@@ -934,10 +939,20 @@ class Worker:
         final_outcomes = []
         for row in report.get('best') or [{}]:
             status = row.get('status', 'peak_error')
-            successful = successful and status in {'peak_confirmed', 'peak_capped'}
             reference = row.get('evaluation_file', '')
-            _, scope = self.evaluation(Path(reference)) if reference else ({}, {})
-            self.append_row(scene, row, status, evaluation_file=reference, scope=scope, report_file=str(path),
+            evaluation, scope = self.evaluation(Path(reference)) if reference else ({}, {})
+            report_file = str(path)
+            if uses_native_percentile and status in {'peak_confirmed', 'peak_capped'}:
+                try:
+                    if (evaluation.get('state') != 'PASS' or not scope
+                            or evaluation.get('trial_id') != row.get('selected_trial_id')):
+                        raise ValueError(evaluation.get('reason') or 'confirmed SLA evidence is missing')
+                    validate_peak_percentile_selection(row, scope, evaluation['raw_row'], sla_columns)
+                except ValueError as error:
+                    status, scope, report_file = 'peak_error', {}, ''
+                    row = dict(reason='SLA 证据复核失败：' + str(error), termination='sla_evidence_invalid')
+            successful = successful and status in {'peak_confirmed', 'peak_capped'}
+            self.append_row(scene, row, status, evaluation_file=reference, scope=scope, report_file=report_file,
                 selected_trial_id=row.get('selected_trial_id', ''), termination_reason=row.get('termination', ''))
             reason = row.get('reason') or '最终报告未提供具体原因，需核查选中作用域和搜索轨迹'
             if status == 'peak_unstable':

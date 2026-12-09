@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import math
 import json
 import re
 import hashlib
 import sys
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from aisbench_artifact_archive import path_is_relative_to
+from aisbench_configuration import PEAK_SLA_COLUMNS
 
 
 CANONICAL_COLUMNS = (
@@ -23,6 +25,22 @@ CANONICAL_COLUMNS = (
     "prefill_token_throughput",
 )
 TOKEN_LATENCY_COLUMNS = ("TTFT avg", "TTFT P90", "TPOT avg", "TPOT SLO_P90")
+NATIVE_SLA_COLUMNS = {
+    column: (column.split()[0], statistic)
+    for mode, statistic in (("p50", "Median"), ("p75", "P75"), ("p99", "P99"))
+    for column in PEAK_SLA_COLUMNS[mode]
+}
+NATIVE_DISTRIBUTION_UNITS = {
+    "E2EL": "ms",
+    "TTFT": "ms",
+    "TPOT": "ms",
+    "ITL": "ms",
+    "InputTokens": "",
+    "OutputTokens": "",
+    "OutputTokenThroughput": "token/s",
+    "PrefillTokenThroughput": "token/s",
+}
+NATIVE_DISTRIBUTION_STATISTICS = ("Min", "Max", "Median", "P75", "P90", "P99")
 SUMMARY_COLUMNS = ["scenario", *CANONICAL_COLUMNS, "repeat_rate", "status"]
 PEAK_FINAL_STATES = {"peak", "peak_confirmed", "peak_capped", "peak_budget", "peak_unstable",
                      "peak_error", "peak_request_error", "peak_no_pass", "peak_cancelled"}
@@ -404,6 +422,120 @@ def validate_stable_scope(scope, base_dir=None):
     return actual["full_counts"]
 
 
+def read_sla_percentiles(scope, base_dir, columns):
+    """Read selected tail metrics from this main scope's original AISBench CSV."""
+    requested = sorted(set(columns).intersection(NATIVE_SLA_COLUMNS))
+    if not requested:
+        return {}
+    selected, header, evidence = _read_native_distribution(scope, base_dir, {"TTFT", "TPOT"}, streaming=True)
+    if any(NATIVE_SLA_COLUMNS[column][1] not in header for column in requested):
+        raise ValueError("missing or duplicate native SLA percentile columns")
+    success = scope_counts(scope)["success"]
+    values, samples = {}, {}
+    for column in requested:
+        metric, percentile = NATIVE_SLA_COLUMNS[column]
+        if metric not in selected:
+            raise ValueError("missing native SLA metric in the selected stage: " + metric)
+        row = selected[metric]
+        count = int(_stage_number(row["N"], integral=True))
+        if not success or not 0 < count <= success or (metric == "TTFT" and count != success):
+            raise ValueError("invalid native SLA sample count: " + metric)
+        try:
+            values[column] = str(_stage_number(row[percentile], "ms"))
+        except DecimalException as error:
+            raise ValueError("invalid native SLA value: " + metric) from error
+        samples[column] = count
+    return {"source": evidence, "stage": scope["measurement_stage"], "unit": "ms", "values": values, "samples": samples}
+
+
+def read_merged_distribution(scope, base_dir):
+    """Read available statistics for the measured stage of the original result."""
+    selected, _, _ = _read_native_distribution(scope, base_dir)
+    success = scope_counts(scope)["success"]
+    values = {}
+    for metric, row in selected.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_ -]*", metric):
+            continue
+        try:
+            count = _stage_number(row["N"], integral=True)
+        except (ValueError, DecimalException):
+            continue
+        if not success or not 0 < count <= success:
+            continue
+        if metric in {"E2EL", "TTFT", "InputTokens", "OutputTokens"} and count != success:
+            continue
+        for statistic in NATIVE_DISTRIBUTION_STATISTICS:
+            raw = row.get(statistic, "").strip()
+            if not raw:
+                continue
+            # Standardize known metrics and preserve the units of custom metrics.
+            unit = NATIVE_DISTRIBUTION_UNITS.get(metric)
+            if unit is not None:
+                try:
+                    raw = str(_stage_number(raw, unit))
+                except (ValueError, DecimalException):
+                    continue
+            elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?: [A-Za-zµμ/%]+)?", raw):
+                continue
+            values[f"{metric} {statistic}"] = raw
+    return values
+
+
+def _read_native_distribution(scope, base_dir, metrics=None, *, streaming=False):
+    stage = scope.get("measurement_stage")
+    if (scope.get("phase") != "main" or (streaming and scope.get("test_type", "stream") != "stream")
+            or scope.get("test_accuracy", scope.get("accuracy", False))
+            or {"default_perf": "total", "stable_stage": "stable"}.get(scope.get("summarizer")) != stage
+            or stage not in {"total", "stable"}):
+        label = "SLA percentiles require an identified main streaming measurement" if streaming else (
+            "distribution statistics require an identified main measurement")
+        raise ValueError(label)
+    source = scope.get("source_csv") or scope.get("result_csv")
+    if not source:
+        raise ValueError("SLA scope is missing its result CSV")
+    path = Path(source)
+    if not path.is_absolute():
+        path = Path(base_dir or ".") / path
+    output_root = Path(base_dir or path.parent).absolute()
+    if ".." in path.parts or not path_is_relative_to(path.resolve(), output_root.resolve()):
+        raise ValueError("SLA percentile scope is outside its output directory")
+    root = _stage_owned(path, output_root).parent
+    tables = []
+    for candidate in (root / "artifacts/experiment/performances").glob("*/*.csv"):
+        raw = _stage_owned(candidate, root).read_bytes()
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        if "Performance Parameters" in (reader.fieldnames or []):
+            tables.append((candidate, raw, reader.fieldnames, list(reader)))
+    if len(tables) != 1:
+        raise ValueError("expected one original performance CSV for SLA percentile selection")
+    candidate, raw, header, rows = tables[0]
+    digest = hashlib.sha256(raw).hexdigest()
+    relative = candidate.relative_to(root).as_posix()
+    evidence = {"path": relative, "sha256": digest}
+    if stage == "stable":
+        if evidence != ((scope.get("measurement") or {}).get("sources") or {}).get("performance"):
+            raise ValueError("SLA percentile source differs from the stable measurement")
+    else:
+        manifest = _stage_owned(root / "artifact_manifest.json", root)
+        files = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+        entries = [entry for entry in files if Path(entry["path"]).as_posix() == relative]
+        if len(entries) != 1 or entries[0]["sha256"] != digest or entries[0]["size"] != len(raw):
+            raise ValueError("SLA percentile source differs from the captured performance CSV")
+    required = {"Performance Parameters", "Stage", "N"}
+    if len(set(header)) != len(header) or not required.issubset(header):
+        raise ValueError("missing or duplicate native SLA percentile columns")
+    selected = {}
+    for row in rows:
+        if None in row or any(value is None for value in row.values()):
+            raise ValueError("malformed original performance CSV row")
+        metric = row["Performance Parameters"].strip()
+        if row["Stage"].strip() == stage and (metrics is None or metric in metrics):
+            if metric in selected:
+                raise ValueError("duplicate native SLA metric for the selected stage")
+            selected[metric] = row
+    return selected, header, evidence
+
+
 def normalize_scope_row(scope: Mapping[str, Any], base_dir: Path | None = None) -> dict[str, str]:
     raw = scope.get("raw_row")
     test_type = str(scope.get("test_type", "stream"))
@@ -415,10 +547,34 @@ def normalize_scope_row(scope: Mapping[str, Any], base_dir: Path | None = None) 
             path = base_dir / path
         if not path.is_file() or path.is_symlink():
             raise ValueError('scope original result is missing or linked')
-        return read_last_result(path, test_type, accuracy)
-    if not isinstance(raw, dict):
+        row = read_last_result(path, test_type, accuracy)
+        if "sla_percentiles" in scope:
+            saved = scope["sla_percentiles"]
+            if not isinstance(saved, dict) or not isinstance(saved.get("values"), dict):
+                raise ValueError("invalid SLA percentile evidence")
+            actual = read_sla_percentiles(scope, base_dir, saved["values"])
+            if not actual or actual != saved:
+                raise ValueError("SLA percentile evidence differs from original performance CSV")
+            row.update(actual["values"])
+        return row
+    if "sla_percentiles" in scope or not isinstance(raw, dict):
         raise ValueError("scope has no original result")
     return normalize_result(raw, test_type, accuracy)
+
+
+def validate_peak_percentile_selection(best, scope, row, columns=None):
+    """Bind a successful peak verdict to its selected native percentile evidence."""
+    reported = (best.get("ttft_column"), best.get("tpot_column"))
+    columns = reported if columns is None else columns
+    native = set(columns).intersection(NATIVE_SLA_COLUMNS)
+    if not native and not set(reported).intersection(NATIVE_SLA_COLUMNS) and "sla_percentiles" not in scope:
+        return
+    proof = scope.get("sla_percentiles", {}).get("values", {})
+    if (columns != reported or not native or set(proof) != native
+            or scope.get("metric_state") != "PASS"
+            or not scope.get("scope_id") or scope["scope_id"] != best.get("selected_scope_id")
+            or any(str(best.get(col, "")) != row.get(col) or row.get(col) != proof[col] for col in native)):
+        raise ValueError("final peak SLA selection differs from the original percentile evidence")
 
 
 def read_accuracy_scope(scope: Mapping[str, Any], base_dir: Path | None = None) -> dict[str, Any]:
@@ -621,7 +777,7 @@ def invalid_result_reason(
             value = float(row.get(name, ""))
         except (TypeError, ValueError):
             return f"invalid or missing metric: {name}"
-        if not math.isfinite(value) or value < 0 or value == 99999:
+        if not math.isfinite(value) or value < 0 or (value == 99999 and name not in NATIVE_SLA_COLUMNS):
             return f"invalid metric or failure sentinel: {name}"
     return ""
 

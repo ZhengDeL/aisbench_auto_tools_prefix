@@ -11,7 +11,8 @@ import uuid
 import hashlib
 from typing import Any
 from aisbench_result_adapter import (SUMMARY_COLUMNS, ROW_STATES, SUCCESS_STATES,
-                                    validate_summary_row, load_scope_index)
+                                    NATIVE_DISTRIBUTION_STATISTICS, NATIVE_DISTRIBUTION_UNITS,
+                                    validate_summary_row, load_scope_index, read_merged_distribution)
 from aisbench_artifact_archive import path_is_relative_to, unlink_if_present
 import aisbench_result_validation as result_validation
 
@@ -23,6 +24,10 @@ METRIC_COLUMNS = (
     'input_token_throughput,prefill_token_throughput,repeat_rate,status'
 ).split(',')
 IDENTITY_COLUMNS = ['task', 'model', 'endpoint', 'service_id', 'run_id', 'source_csv']
+EXISTING_DISTRIBUTION_COLUMNS = {'TTFT P90', 'TPOT P90'}
+DISTRIBUTION_COLUMNS = [f'{metric} {statistic}' for metric in NATIVE_DISTRIBUTION_UNITS
+                        for statistic in NATIVE_DISTRIBUTION_STATISTICS
+                        if f'{metric} {statistic}' not in EXISTING_DISTRIBUTION_COLUMNS]
 TERMINAL_STATES = {'success', 'failed', 'cancelled', 'cleanup_failed', 'not_started'}
 _SECRET_KEYS = re.compile(r'(?i)^(?:api[_-]?key|password|passwd|secret|authorization|access_token|bearer_token|api_url|prefill_rank_warmup_url|url)$')
 _COPIED_LOGS: dict[tuple[str, str], tuple[int, int]] = {}
@@ -124,6 +129,26 @@ def metric_rows(content: bytes, accuracy_rows: set[int] | None = None) -> list[d
         validate_summary_row(row, accuracy=index in (accuracy_rows or set()))
         rows.append(row)
     return rows
+
+
+def merged_distribution(row, entry, result_dir, output):
+    """Read optional statistics for the result row's selected scope."""
+    if not entry or any(entry.get(key) != row.get(key) for key in ('scenario', 'current_time', 'status')):
+        return {}
+    scope = entry.get('scope')
+    if (not isinstance(scope, dict) or not scope.get('scope_id')
+            or scope['scope_id'] != entry.get('selected_scope_id')
+            or scope.get('state') not in {'PASS', 'SLO_FAIL'}):
+        return {}
+    source = scope.get('source_csv') or scope.get('result_csv')
+    if not source:
+        return {}
+    try:
+        path = result_validation.artifact_path(source, output, result_dir, entry.get('_origin_output_root'))
+        values = read_merged_distribution(dict(scope, source_csv=str(path)), output)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error):
+        return {}  # The existing rows are usable when optional statistics are unavailable.
+    return {key: value for key, value in values.items() if key not in EXISTING_DISTRIBUTION_COLUMNS}
 
 
 def contained_result(status: dict[str, Any]) -> Path | None:
@@ -330,7 +355,9 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                     if any(not ok for name, ok, _ in checks
                            if name not in {'final states successful', 'csv no failed/no_result'}):
                         raise ValueError('scope provenance validation failed')
-                merged.extend({**{key: str(status.get(key, '')) for key in IDENTITY_COLUMNS}, **row} for row in rows)
+                identity = {key: str(status.get(key, '')) for key in IDENTITY_COLUMNS}
+                merged.extend({**identity, **row, **merged_distribution(row, (index or {}).get(ordinal), source.parent, output)}
+                              for ordinal, row in enumerate(rows))
                 aliases[named_csv] = content
                 status.update(result_csv=str(named_csv), results_state='ready' if terminal else 'running')
             if terminal or final:
@@ -357,7 +384,9 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
             else:
                 status['results_state'] = 'pending'
         published.append(status)
-    metrics = csv_bytes(IDENTITY_COLUMNS + METRIC_COLUMNS, merged)
+    standard_columns = IDENTITY_COLUMNS + METRIC_COLUMNS + DISTRIBUTION_COLUMNS
+    additional_columns = sorted({column for row in merged for column in row}.difference(standard_columns))
+    metrics = csv_bytes(standard_columns + additional_columns, merged)
     signature_data = {
         'batch_id': batch_id, 'final': final, 'tasks': stable_status(published),
         'artifact_errors': errors,
