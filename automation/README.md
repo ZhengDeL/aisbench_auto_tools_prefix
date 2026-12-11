@@ -306,6 +306,8 @@ outputs/default/<批次号>/
 
 批次 JSON 的 `generation_dir` 和 `generation_hashes` 指向一次一致快照；需要严格一致的机器读取，应从该入口读取同一代文件。顶层 CSV 为便捷入口。`merged_metrics.csv` 的前 29 列沿用六个身份字段和 23 个任务字段。其后导出该行主测窗口的原生性能分布统计 `Min`、`Max`、`Median`（P50）、`P75`、`P90`、`P99`，按 `<指标> <统计项>` 命名。TTFT、TPOT 的 P90 保留在现有的 `TTFT P90` 和 `TPOT SLO_P90` 列。标准延迟指标的单位是毫秒，吞吐的单位是 token/s，Token 长度的单位是 token。其他原生指标按原表单位输出。原始报告或统计项缺失时，对应单元格留空。
 
+运行中每完成一个固定场景或摸高轮次，就会更新结果 CSV。结果目录的 `execution.log` 从任务启动时持续写入。任务失败或取消后，汇总保留能够核对原始证据的已完成行，任务索引显示原终态和 `results_state=partial`。核验失败的行记录在 `results_rejected_rows`，缺少结果目录日志时标记 `execution_log_missing`。未完成的摸高不会写成已确认结果。
+
 每任务汇总保留以下 **23 列及顺序**，按原生表头名称读取，支持相应旧/新原生列格式，不按位置盲取：
 
 ```text

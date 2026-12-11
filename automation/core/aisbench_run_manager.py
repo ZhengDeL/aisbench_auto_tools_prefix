@@ -1578,9 +1578,13 @@ def write_batch(path: Path | None, batch_id: str, jobs: list[Job],
                 final: bool = False) -> list[str]:
     if path is None:
         return []
-    publish_native_logs(path, jobs, final=final)
-    statuses = [job.status() for job in jobs]
-    return publish_batch(path, batch_id, statuses, final=final)
+    try:
+        publish_native_logs(path, jobs, final=final)
+    finally:
+        # A log-collection failure must still propagate and stop the batch,
+        # after publishing any completed measurements already on disk.
+        errors = publish_batch(path, batch_id, [job.status() for job in jobs], final=final)
+    return errors
 
 
 def finish_job(job: Job, state: str, exit_code: int | None) -> None:

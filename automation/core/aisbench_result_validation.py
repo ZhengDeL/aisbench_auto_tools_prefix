@@ -238,11 +238,13 @@ def verify_nearest_manifest(path: Path, output_root: Path, verified: set[Path]) 
 
 
 def indexed_scope(entry: dict, result_dir: Path, host_output_dir: Path,
-                  verified_manifests: set[Path] | None = None) -> tuple[dict, list[dict]]:
+                  verified_manifests: set[Path] | None = None, *,
+                  verify_archive: bool = True) -> tuple[dict, list[dict]]:
     evaluation = {}
     if entry.get("evaluation_file"):
         path = artifact_path(entry["evaluation_file"], host_output_dir, result_dir, entry.get('_origin_output_root'))
-        verify_nearest_manifest(path, host_output_dir, verified_manifests if verified_manifests is not None else set())
+        if verify_archive:
+            verify_nearest_manifest(path, host_output_dir, verified_manifests if verified_manifests is not None else set())
         evaluation = json.loads(path.read_text(encoding="utf-8"))
     scopes = evaluation.get("main_scopes", evaluation.get("scopes", []))
     if not isinstance(scopes, list):
@@ -271,7 +273,7 @@ def indexed_scope(entry: dict, result_dir: Path, host_output_dir: Path,
 
 
 def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir: Path,
-                      verified_manifests: set[Path] | None = None) -> None:
+                      verified_manifests: set[Path] | None = None, *, interrupted_round: bool = False) -> None:
     verified_manifests = verified_manifests if verified_manifests is not None else set()
     def resolve(raw):
         return artifact_path(raw, host_output_dir, result_dir, entry.get('_origin_output_root'))
@@ -301,7 +303,8 @@ def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir:
                (*PERFORMANCE_COLUMNS, 'input_len', 'output_len', 'total_req', 'max_cc')):
             raise ValueError('unmeasured scope cannot contain measured performance or request counts')
         return
-    selected, scopes = indexed_scope(entry, result_dir, host_output_dir, verified_manifests)
+    selected, scopes = indexed_scope(entry, result_dir, host_output_dir, verified_manifests,
+                                     verify_archive=not interrupted_round)
     accuracy = bool(selected.get("test_accuracy", selected.get("accuracy", False)))
     validate_summary_row(row, accuracy=accuracy)
     for scope in scopes:
@@ -346,6 +349,19 @@ def check_indexed_row(row: dict, entry: dict, result_dir: Path, host_output_dir:
     raw_source = source_scope.get('source_csv') or source_scope.get('result_csv')
     if raw_source:
         source_scope['source_csv'] = str(resolve(raw_source))
+    if interrupted_round:
+        # The enclosing search archive may stop mid-seal. The completed
+        # trial's selected scope must independently substantiate its CSV.
+        path = Path(source_scope['source_csv'])
+        manifest = path.parent / 'artifact_manifest.json'
+        if path.is_symlink() or manifest.is_symlink():
+            raise ValueError('completed round source or manifest is linked')
+        content = path.read_bytes()
+        files = json.loads(manifest.read_text(encoding='utf-8'))['files']
+        matches = [item for item in files if item['path'] == path.name]
+        if (len(matches) != 1 or matches[0]['sha256'] != hashlib.sha256(content).hexdigest()
+                or matches[0]['size'] != len(content)):
+            raise ValueError('completed round CSV differs from its scope manifest')
     source = normalize_scope_row(source_scope, host_output_dir)
     if best and row['status'] in SUCCESS_STATES:
         validate_peak_percentile_selection(best[0], selected, source)

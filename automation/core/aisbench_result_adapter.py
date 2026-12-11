@@ -11,6 +11,7 @@ import hashlib
 import sys
 from datetime import datetime
 from decimal import Decimal, DecimalException, InvalidOperation
+from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from aisbench_artifact_archive import path_is_relative_to
@@ -748,13 +749,15 @@ def selected_measurement(report: Mapping[str, Any], base_dir: Path) -> tuple[dic
 
 
 def load_scope_index(result_dir: Path) -> dict[int, dict[str, Any]] | None:
+    return read_scope_index(result_dir)[0]
+
+
+def read_scope_index(result_dir: Path, content=None, *, recover_prefix=False):
+    """Bind the scope index to the CSV bytes the caller will actually read."""
     path = result_dir / "result_scopes.json"
     if not path.exists():
-        return None  # Legacy artifacts remain readable, explicitly unscoped.
+        return None, content  # Legacy artifacts remain readable, explicitly unscoped.
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, dict) and payload.get('csv_sha256'):
-        if hashlib.sha256((result_dir / 'all_results.csv').read_bytes()).hexdigest() != payload['csv_sha256']:
-            raise ValueError('scope index belongs to a different CSV generation')
     entries = payload.get("rows", payload.get("entries")) if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         raise ValueError("invalid result scope index")
@@ -766,7 +769,19 @@ def load_scope_index(result_dir: Path) -> dict[int, dict[str, Any]] | None:
         if isinstance(number, bool) or not isinstance(number, int) or number < 0 or number in result:
             raise ValueError("duplicate or invalid result scope identity")
         result[number] = {**entry, '_origin_output_root': payload.get('output_root', '')}
-    return result
+    digest = payload.get('csv_sha256')
+    if digest:
+        if content is None:
+            content = (result_dir / 'all_results.csv').read_bytes()
+        if hashlib.sha256(content).hexdigest() != digest:
+            if recover_prefix and set(result) == set(range(len(result))):
+                reader = csv.reader(io.StringIO(content.decode('utf-8-sig'), newline=''), strict=True)
+                if sum(1 for _ in islice(reader, len(result) + 1)) == len(result) + 1:
+                    prefix = b''.join(content.splitlines(keepends=True)[:reader.line_num])
+                    if hashlib.sha256(prefix).hexdigest() == digest:
+                        return result, prefix
+            raise ValueError('scope index belongs to a different CSV generation')
+    return result, content
 
 
 def invalid_result_reason(

@@ -10,9 +10,9 @@ import re
 import uuid
 import hashlib
 from typing import Any
-from aisbench_result_adapter import (SUMMARY_COLUMNS, ROW_STATES, SUCCESS_STATES,
+from aisbench_result_adapter import (ROW_STATES, SUCCESS_STATES,
                                     NATIVE_DISTRIBUTION_STATISTICS, NATIVE_DISTRIBUTION_UNITS,
-                                    validate_summary_row, load_scope_index, read_merged_distribution)
+                                    validate_summary_row, read_scope_index, read_merged_distribution)
 from aisbench_artifact_archive import path_is_relative_to, unlink_if_present
 import aisbench_result_validation as result_validation
 
@@ -115,20 +115,41 @@ def save_effective_config(task_path: Path, metadata: dict[str, Any],
     atomic_json(task_path / 'config.redacted.json', redacted(payload))
 
 
-def metric_rows(content: bytes, accuracy_rows: set[int] | None = None) -> list[dict[str, str]]:
+def metric_rows(content: bytes, accuracy_rows: set[int] | None = None, rejected=None):
     records = list(csv.reader(io.StringIO(content.decode('utf-8-sig'), newline=''), strict=True))
     if not records or records[0] != METRIC_COLUMNS:
         raise ValueError('unexpected metric schema')
     rows = []
     for index, values in enumerate(records[1:]):
-        if len(values) != len(METRIC_COLUMNS):
-            raise ValueError('incomplete metric row')
-        row = dict(zip(METRIC_COLUMNS, values))
-        if not row['scenario'] or row['status'] not in ROW_STATES:
-            raise ValueError('invalid metric identity or state')
-        validate_summary_row(row, accuracy=index in (accuracy_rows or set()))
+        try:
+            if len(values) != len(METRIC_COLUMNS):
+                raise ValueError('incomplete metric row')
+            row = dict(zip(METRIC_COLUMNS, values))
+            if not row['scenario'] or row['status'] not in ROW_STATES:
+                raise ValueError('invalid metric identity or state')
+            validate_summary_row(row, accuracy=index in (accuracy_rows or set()))
+        except ValueError:
+            if rejected is None:
+                raise
+            rejected[index] = 'numeric_schema_invalid'
+            row = None
         rows.append(row)
     return rows
+
+
+def verified_partial_rows(rows, index, result_dir, output, rejected):
+    """Keep independently verified records, including completed peak rounds."""
+    verified_manifests = set()
+    for ordinal, row in enumerate(rows):
+        if row is None:
+            continue
+        try:
+            result_validation.check_indexed_row(
+                row, index[ordinal], result_dir, output, verified_manifests,
+                interrupted_round=row['status'] == 'peak_round')
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error):
+            rejected[ordinal] = 'scope_provenance_invalid'
+            rows[ordinal] = None
 
 
 def merged_distribution(row, entry, result_dir, output):
@@ -263,6 +284,10 @@ def input_signature(batch_id: str, statuses: list[dict[str, Any]], final: bool) 
                 candidates.append(source.parent / 'execution.log')
             if status.get('launcher_log'):
                 candidates.append(Path(status['launcher_log']))
+            if status.get('host_output_dir') and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', status.get('output_label', '')):
+                output = Path(status['host_output_dir'])
+                label = status['output_label']
+                candidates.extend(output / (label + suffix) for suffix in ('__execution.log', '__launcher.log'))
         for path in candidates:
             try:
                 stat = path.lstat()
@@ -306,11 +331,13 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                       completed_tests=0, passed_tests=0, peak_tests=0, failed_tests=0,
                       peak_rounds=0, named_launcher_log='')
         terminal = status.get('state') in TERMINAL_STATES
-        merged_before = len(merged)
+        partial = terminal and status['state'] != 'success'
+        result_dir = None
         stage = 'result_path'
         try:
             source = contained_result(status)
             if source is not None:
+                result_dir = source.parent
                 status['source_csv'] = str(source)
             if source is None or not source.is_file():
                 if terminal:
@@ -318,27 +345,49 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                     if status.get('state') == 'success':
                         raise ValueError('successful worker has no metrics')
             else:
-                index = load_scope_index(source.parent)
+                stage = 'scope_provenance'
+                index, content = read_scope_index(result_dir, recover_prefix=partial or not terminal)
+                if index is None and status.get('result_scopes'):
+                    raise ValueError('missing declared measurement scope index')
+                if content is None:
+                    content = source.read_bytes()
                 stage = 'numeric_schema'
                 accuracy_rows = {ordinal for ordinal, entry in (index or {}).items()
                                  if entry.get('test_accuracy') or entry.get('accuracy')
                                  or isinstance(entry.get('scope'), dict) and
                                  entry['scope'].get('test_accuracy', entry['scope'].get('accuracy', False))}
-                content = source.read_bytes()
-                rows = metric_rows(content, accuracy_rows)
-                if not rows and terminal and status.get('state') == 'success':
+                rejected = {}
+                partial_scoped = partial and index is not None
+                rows = metric_rows(content, accuracy_rows, rejected if index is not None and (partial or not terminal) else None)
+                if index is not None and set(index) != set(range(len(rows))):
+                    stage = 'scope_provenance'
+                    raise ValueError('scope index does not cover every result row')
+                if partial_scoped:
+                    verified_partial_rows(rows, index, result_dir, output, rejected)
+                if rejected:
+                    status['results_rejected_rows'] = [
+                        {'row_index': ordinal, 'reason': reason}
+                        for ordinal, reason in sorted(rejected.items())]
+                    if partial_scoped and not any(rows):
+                        stage = 'scope_provenance'
+                        raise ValueError('no verified rows remain')
+                indexed_rows = [(ordinal, row) for ordinal, row in enumerate(rows) if row is not None]
+                measured_rows = [row for _, row in indexed_rows]
+                if not measured_rows and terminal and status.get('state') == 'success':
                     raise ValueError('successful worker has no metric rows')
-                finals = [row for row in rows if row['status'] != 'peak_round']
+                finals = [row for row in measured_rows if row['status'] != 'peak_round']
                 status['completed_tests'] = len(finals)
-                status['passed_tests'] = sum(row['status'] == 'passed' for row in rows)
-                status['peak_tests'] = sum(row['status'] in SUCCESS_STATES - {'passed'} for row in rows)
+                status['passed_tests'] = sum(row['status'] == 'passed' for row in measured_rows)
+                status['peak_tests'] = sum(row['status'] in SUCCESS_STATES - {'passed'} for row in measured_rows)
                 status['failed_tests'] = sum(row['status'] not in SUCCESS_STATES for row in finals)
-                status['peak_rounds'] = len(rows) - len(finals)
+                status['peak_rounds'] = len(measured_rows) - len(finals)
                 identities = status.get('planned_scenarios')
                 stage = 'planned_identity'
                 if terminal and identities is not None:
                     actual_identities = [row['scenario'] for row in finals]
-                    if actual_identities != identities[:len(actual_identities)]:
+                    remaining = iter(identities)
+                    if (any(name not in remaining for name in actual_identities) if rejected
+                            else actual_identities != identities[:len(actual_identities)]):
                         raise ValueError('unexpected or duplicated completed scenario identity')
                 if terminal and status.get('state') == 'success':
                     stage = 'planned_identity'
@@ -349,33 +398,26 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                         raise ValueError('incomplete successful result set')
                     if identities is not None and [row['scenario'] for row in finals] != identities:
                         raise ValueError('planned scenario identities differ')
-                if terminal and (index is not None or status.get('result_scopes')):
+                if terminal and not partial_scoped and (index is not None or status.get('result_scopes')):
                     stage = 'scope_provenance'
                     checks = result_validation.validate_results(source.parent, output, require_scopes=bool(status.get('result_scopes')))
                     if any(not ok for name, ok, _ in checks
                            if name not in {'final states successful', 'csv no failed/no_result'}):
                         raise ValueError('scope provenance validation failed')
                 identity = {key: str(status.get(key, '')) for key in IDENTITY_COLUMNS}
-                merged.extend({**identity, **row, **merged_distribution(row, (index or {}).get(ordinal), source.parent, output)}
-                              for ordinal, row in enumerate(rows))
-                aliases[named_csv] = content
-                status.update(result_csv=str(named_csv), results_state='ready' if terminal else 'running')
-            if terminal or final:
-                stage = 'log_artifacts'
-                launcher = Path(status['launcher_log']) if status.get('launcher_log') else None
-                if launcher and launcher.is_file():
-                    target = output / (label + '__launcher.log')
-                    aliases[target] = launcher.read_bytes()
-                    status['named_launcher_log'] = str(target)
-                if source and (source.parent / 'execution.log').is_file():
-                    aliases[output / (label + '__execution.log')] = (source.parent / 'execution.log').read_bytes()
-        except (OSError, UnicodeError, ValueError, csv.Error):
-            del merged[merged_before:]
+                if measured_rows or not terminal:
+                    aliases[named_csv] = csv_bytes(METRIC_COLUMNS, measured_rows) if rejected else content
+                    result_state = ('partial' if partial else 'ready') if terminal else 'running'
+                    status.update(result_csv=str(named_csv), results_state=result_state)
+                else:
+                    status['results_state'] = 'missing'
+                merged.extend([{**identity, **row, **merged_distribution(row, (index or {}).get(ordinal), source.parent, output)}
+                               for ordinal, row in indexed_rows])
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, csv.Error):
             if terminal or final:
                 messages = {'result_path': '结果文件缺失或路径不属于本任务', 'numeric_schema': '结果列、数值或状态不合法',
                             'planned_identity': '已完成场景与计划不一致，或成功任务中含失败场景',
-                            'scope_provenance': '原始测量范围、计数或指标证据核验失败',
-                            'log_artifacts': '日志证据无法读取或归档'}
+                            'scope_provenance': '原始测量范围、计数或指标证据核验失败'}
                 status.update(results_state='invalid', results_error='metrics_or_artifact_invalid', result_csv='',
                               results_error_code=stage + '_invalid', results_error_message=messages[stage])
                 errors.append(str(status.get('task', label)) + ': ' + stage + '_invalid')
@@ -383,6 +425,26 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                 unlink_if_present(named_csv)
             else:
                 status['results_state'] = 'pending'
+        if terminal or final:
+            log_targets = []
+            if status.get('launcher_log'):
+                log_targets.append((Path(status['launcher_log']), output / (label + '__launcher.log'), 'named_launcher_log'))
+            if result_dir is not None:
+                log_targets.append((result_dir / 'execution.log', output / (label + '__execution.log'), 'execution_log'))
+            for log, target, field in log_targets:
+                try:
+                    if log.is_file():
+                        if log.is_symlink() or target.is_symlink():
+                            raise ValueError('linked execution or launcher log')
+                        log_content = log.read_bytes()
+                        if not target.is_file() or target.read_bytes() != log_content:
+                            atomic_bytes(target, log_content)
+                        status[field] = str(target)
+                    elif field == 'execution_log':
+                        status['execution_log_missing'] = True
+                except (OSError, ValueError):
+                    status['results_log_error'] = 'log_artifacts_invalid'
+                    errors.append(str(status.get('task', label)) + ': log_artifacts_invalid')
         published.append(status)
     standard_columns = IDENTITY_COLUMNS + METRIC_COLUMNS + DISTRIBUTION_COLUMNS
     additional_columns = sorted({column for row in merged for column in row}.difference(standard_columns))

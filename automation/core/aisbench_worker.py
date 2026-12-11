@@ -290,6 +290,9 @@ class Worker:
         self.task_log = Path(os.environ.get('AISBENCH_TASK_LOG') or self.result / 'execution.log')
         validate_output_path(self.task_log, [RELEASE_ROOT / 'aisbench_auto_tools_prefix', values['TOOLS_HOST_DIR']])
         self.human = private_binary(self.task_log, NATIVE_ROOTS)
+        self.execution_log = self.result / 'execution.log'
+        self.result_log = (private_binary(self.execution_log, NATIVE_ROOTS)
+                           if self.task_log.resolve() != self.execution_log.resolve() else None)
         self.events_file = self.result / 'events.jsonl'
         self.events = private_binary(self.events_file, NATIVE_ROOTS)
         REDACTOR.register(values['API_KEY'])
@@ -391,9 +394,15 @@ class Worker:
         payload.update(REDACTOR.value(fields))
         try:
             context = 'task' if scope == 'task' else (self.current or 'task')
-            self.human.write(f'{now} {level} [{context}] [{event}] {safe}\n'.encode())
+            line = f'{now} {level} [{context}] [{event}] {safe}\n'.encode()
+            self.human.write(line)
+            result_log = getattr(self, 'result_log', None)
+            if result_log is not None:
+                result_log.write(line)
             self.events.write((json.dumps(payload, ensure_ascii=False, allow_nan=False) + '\n').encode())
-            for stream in (self.human, self.events):
+            for stream in (result_log, self.human, self.events):
+                if stream is None:
+                    continue
                 stream.flush()
                 os.fsync(stream.fileno())
         except OSError:
@@ -709,13 +718,13 @@ class Worker:
         report, scope = self.evaluation(file)
         passed = rc == 0 and report.get('state') == 'PASS' and bool(scope)
         raw = dict(report.get('raw_row') or {}) if passed else {}
-        self.append_row(scene, raw, 'passed' if passed else 'failed', evaluation_file=str(file), scope=scope,
-                        test_type=scene['test_type'], test_accuracy=scene['accuracy'],
-                        measurement_state=report.get('state', 'ERROR'))
         write_archive_manifest(evidence, task_kind='performance', archive_name=scene['name'],
             run_tag=self.run_id, output_root=self.output, source_root=evidence / 'native_runtime',
             extra_metadata={'test_type': scene['test_type'], 'test_accuracy': scene['accuracy'],
                             'selected_scope_id': scope.get('scope_id', ''), 'evaluation_file': str(file)})
+        self.append_row(scene, raw, 'passed' if passed else 'failed', evaluation_file=str(file), scope=scope,
+                        test_type=scene['test_type'], test_accuracy=scene['accuracy'],
+                        measurement_state=report.get('state', 'ERROR'))
         reason = report.get('reason') or report.get('selection_reason') or (
             '执行与数据完整性检查通过' if passed else '未取得可信测量报告或作用域')
         if rc != 0:
@@ -936,7 +945,7 @@ class Worker:
                 run_tag=tag, output_root=self.output, extra_metadata={'termination': 'incomplete_report'})
             return False
         successful = rc == 0 and bool(report.get('best'))
-        final_outcomes = []
+        final_outcomes, final_rows = [], []
         for row in report.get('best') or [{}]:
             status = row.get('status', 'peak_error')
             reference = row.get('evaluation_file', '')
@@ -952,8 +961,8 @@ class Worker:
                     status, scope, report_file = 'peak_error', {}, ''
                     row = dict(reason='SLA 证据复核失败：' + str(error), termination='sla_evidence_invalid')
             successful = successful and status in {'peak_confirmed', 'peak_capped'}
-            self.append_row(scene, row, status, evaluation_file=reference, scope=scope, report_file=report_file,
-                selected_trial_id=row.get('selected_trial_id', ''), termination_reason=row.get('termination', ''))
+            final_rows.append((row, status, dict(evaluation_file=reference, scope=scope, report_file=report_file,
+                selected_trial_id=row.get('selected_trial_id', ''), termination_reason=row.get('termination', ''))))
             reason = row.get('reason') or '最终报告未提供具体原因，需核查选中作用域和搜索轨迹'
             if status == 'peak_unstable':
                 summaries = report.get('summaries', [])
@@ -991,6 +1000,8 @@ class Worker:
             source_root=Path(previous['source_root']) if previous.get('source_root') else None,
             captured_outputs_dir=previous.get('captured_outputs_dir', ''),
             extra_metadata=self.convert_paths(previous.get('extra_metadata', {})))
+        for row, status, metadata in final_rows:
+            self.append_row(scene, row, status, **metadata)
         if len(final_outcomes) == 1:
             outcome = dict(final_outcomes[0])
             status, reason = outcome.pop('status'), outcome.pop('reason')
@@ -1027,13 +1038,12 @@ class Worker:
             level=terminal_level, exit_code=rc,
             result_csv=str(self.result / 'all_results.csv'), outcome_counts=counts,
             scenario_outcomes=self.scenario_outcomes, non_success_scenarios=non_success)
-        for stream in (self.human, self.events):
+        for stream in (self.human, self.events, self.result_log):
+            if stream is None:
+                continue
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
-        if self.task_log != self.result / 'execution.log':
-            validate_output_path(self.result / 'execution.log', NATIVE_ROOTS)
-            shutil.copyfile(self.task_log, self.result / 'execution.log')
         atomic_json(self.output / 'scenario_results' / 'latest.json', dict(run_id=self.run_id, result_dir=str(self.result), exit_code=rc))
         if os.name == 'posix':
             latest = self.output / 'scenario_results' / 'latest'
