@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aisbench_artifact_archive import write_archive_manifest
+from aisbench_configuration import DEFAULT_PEAK_CONFIRM_RUNS
 from aisbench_result_adapter import (
     NATIVE_SLA_COLUMNS, invalid_result_reason, normalize_scope_row, read_last_result, read_sla_percentiles,
     selected_measurement, validate_stable_scope,
@@ -58,7 +59,7 @@ AISBENCH_FLAG_OPTIONS = {
 }
 PEAK_SETTINGS = {
     "precision": (1, "peak_precision"),
-    "confirm_runs": (3, "peak_confirm_runs"),
+    "confirm_runs": (DEFAULT_PEAK_CONFIRM_RUNS, "peak_confirm_runs"),
     "confirm_min_requests": (100, "peak_confirm_min_requests"),
     "max_trials": (40, "peak_max_trials"),
     "trial_timeout": (1800, "peak_trial_timeout"),
@@ -66,6 +67,9 @@ PEAK_SETTINGS = {
     "invalid_retries": (1, "peak_invalid_retries"),
     "floor_concurrency": (1, "peak_floor_cc"),
 }
+
+NEAR_SLA_UTILIZATION = 0.95
+SOFT_FLOOR_MIN_UTILIZATION = 1.15
 
 
 @dataclass
@@ -83,7 +87,7 @@ class SearchCase:
     args: Dict[str, Any] = field(default_factory=dict)
     forward_args: List[str] = field(default_factory=list)
     precision: int = 1
-    confirm_runs: int = 3
+    confirm_runs: int = DEFAULT_PEAK_CONFIRM_RUNS
     confirm_min_requests: int = 100
     max_trials: int = 40
     trial_timeout: float = 1800
@@ -1257,22 +1261,90 @@ class PeakSearcher:
                          [item.trial_id for item in results])
         return results[-1]
 
-    def probe_window(self, lower, upper):
+    def sla_pressure(self, result):
+        """Return the measured fraction of each enabled SLA limit."""
+        if result is None or result.state not in {"PASS", "SLO_FAIL"}:
+            return ()
+        limits = slo_metadata(self.case, None, self.config)["effective_limits"]
+        pressure = []
+        for column, limit in (
+            (self.config.ttft_column, limits["ttft_limit"] * 1000),
+            (self.config.tpot_column, limits["tpot_limit"]),
+        ):
+            if limit <= 0:
+                continue
+            value = parse_metric_float(result.metrics.get(column))
+            if value is None or value <= 0 or not math.isfinite(limit):
+                return ()
+            ratio = value / limit
+            if not math.isfinite(ratio):
+                return ()
+            pressure.append(ratio)
+        if pressure and (max(pressure) <= 1) == (result.state == "PASS"):
+            return tuple(pressure)
+        return ()
+
+    def choose_probe(self, lower, upper, success, failure, *, allow_near_pass=False):
+        """Use latency as a hint within the integer bisection depth bound."""
+        midpoint = (lower + upper) // 2
+        if lower == upper or self.profile != "explore" or self.case.precision != 1:
+            return midpoint, "midpoint"
+        passing = self.sla_pressure(success)
+        failing = self.sla_pressure(failure)
+        if passing and failing:
+            span = failure.concurrency - success.concurrency
+            crossings = [
+                success.concurrency + span * (1 - low) / (high - low)
+                for low, high in zip(passing, failing) if low <= 1 < high
+            ]
+            if not crossings:
+                return midpoint, "midpoint"
+            predicted = math.floor(min(crossings)) + 1
+            source = "interpolated_sla"
+        elif allow_near_pass and failure is None and passing and max(passing) >= NEAR_SLA_UTILIZATION:
+            predicted = max(success.concurrency + 1, math.ceil(success.concurrency / max(passing)))
+            source = "near_sla_pass"
+        else:
+            return midpoint, "midpoint"
+        # An inclusive probe window of n unknown points contains n+1
+        # possible boundary positions. Each branch must fit the remaining
+        # binary steps, even if the latency forecast is wrong.
+        branch_capacity = 1 << ((upper - lower + 1).bit_length() - 1)
+        return max(upper - branch_capacity + 1, min(predicted, lower + branch_capacity - 1)), source
+
+    def probe_window(self, lower, upper, *, probe_soft_floor=False):
         """Bisect inclusive unknown bounds without fabricating endpoint states."""
         success = failure = None
+        use_near_pass = True
+        first_probe = True
         while lower <= upper:
             if success is not None and failure is not None and failure.concurrency - success.concurrency <= self.case.precision:
                 break
-            middle = (lower + upper) // 2
+            middle, source = self.choose_probe(lower, upper, success, failure, allow_near_pass=use_near_pass)
+            if source == "near_sla_pass":
+                use_near_pass = False
             cached = bool(self.cache.get(self.observation_key(middle)))
-            self.logger.info("区间二分：当前[%s,%s]，先测中点%s，端点不预设通过或失败", lower, upper, middle,
+            self.logger.info("区间探测：当前[%s,%s]，测点%s（%s），端点不预设通过或失败",
+                             lower, upper, middle, source,
                              extra=self.decision_fields("window_probe",
                                  message=("当前区间[" + str(lower) + "," + str(upper) + "]，复用本场景并发"
                                           + str(middle) + "已有观测后更新区间") if cached else None,
                                  window=[lower, upper], next_concurrency=middle,
-                                 next_action="reuse_observation" if cached else "probe_midpoint",
+                                 next_action="reuse_observation" if cached else "probe_" + source,
                                  observation_source="case_cache" if cached else "new_measurement"))
             result = self.evaluate(middle)
+            if first_probe and probe_soft_floor and not result.passed and middle > lower:
+                pressure = self.sla_pressure(result)
+                if pressure and max(pressure) >= max(SOFT_FLOOR_MIN_UTILIZATION, middle / lower):
+                    self.logger.info("区间起测并发%s明显超限，直接探测软下界%s", middle, lower,
+                                     extra=self.decision_fields("window_probe", window=[lower, middle],
+                                         next_concurrency=lower, next_action="probe_soft_floor",
+                                         observation_source="new_measurement"))
+                    floor_result = self.evaluate(lower)
+                    if not floor_result.passed:
+                        return None, floor_result
+                    return self.binary_between(floor_result, result)
+            first_probe = False
             if result.passed:
                 success, lower = result, result.concurrency + 1
             else:
@@ -1294,15 +1366,16 @@ class PeakSearcher:
         left, right = success_result.concurrency, fail_result.concurrency
         best = success_result
         while right - left > self.case.precision:
-            middle = (left + right) // 2
+            middle, source = self.choose_probe(left + 1, right - 1, best, fail_result)
             cached = bool(self.cache.get(self.observation_key(middle)))
-            self.logger.info("边界二分：已观测通过%s、失败%s，中点%s", left, right, middle,
+            self.logger.info("边界探测：已观测通过%s、失败%s，测点%s（%s）", left, right, middle, source,
                              extra=self.decision_fields("boundary_probe",
                                  message=("当前边界[" + str(left) + "," + str(right) + "]，复用本场景并发"
                                           + str(middle) + "已有观测后更新边界") if cached else None,
                                  window=[left, right],
                                  known_pass=left, known_fail=right, next_concurrency=middle,
-                                 next_action="reuse_observation" if cached else "bisect_observed_boundary",
+                                 next_action="reuse_observation" if cached else (
+                                     "bisect_observed_boundary" if source == "midpoint" else "probe_" + source),
                                  observation_source="case_cache" if cached else "new_measurement"))
             result = self.evaluate(middle)
             if result.passed:
@@ -1345,34 +1418,71 @@ class PeakSearcher:
             upper = max(current.concurrency + 1, current.concurrency * 2)
             if cap:
                 upper = min(upper, cap)
+            middle = (current.concurrency + 1 + upper) // 2
             self.logger.info("端点%s已测通过；扩展窗口[%s,%s]，先测中点%s；硬顶=%s",
-                             current.concurrency, current.concurrency + 1, upper,
-                             (current.concurrency + 1 + upper) // 2, cap or "关闭",
+                             current.concurrency, current.concurrency + 1, upper, middle, cap or "关闭",
                              extra=self.decision_fields("window_expand", known_pass=current.concurrency,
                                  window=[current.concurrency + 1, upper], hard_cap=cap,
-                                 next_concurrency=(current.concurrency + 1 + upper) // 2,
+                                 next_concurrency=middle,
                                  next_action="expand_and_bisect"))
-            # For a measured endpoint 200 this probes 201..400 at 300 first,
-            # rather than paying for an unmeasured 400 before using the range.
-            success, failure = self.probe_window(current.concurrency + 1, upper)
-            if success is not None:
-                current = success
-            if failure is not None:
-                return current, failure
+            result = self.evaluate(middle)
+            if not result.passed:
+                return current, result
+            current = result
+            if middle < upper:
+                self.logger.info("扩窗中点%s通过，测量窗口上端%s", middle, upper,
+                                 extra=self.decision_fields("window_probe", window=[middle + 1, upper],
+                                     known_pass=middle, next_concurrency=upper, next_action="probe_window_end"))
+                result = self.evaluate(upper)
+                if not result.passed:
+                    return current, result
+                current = result
         return current, None
+
+    def resume_above(self, success):
+        """Bracket a moved boundary with one probe per widening step."""
+        cap = self.config.auto_expand_max_concurrency
+        start = success.concurrency
+        if cap and start == cap:
+            return success, None
+        hint_limit = cap or max(self.case.max_concurrency, start * 2)
+        hints = self.compatible_observation_points("SLO_FAIL", start, hint_limit)
+        distance = min(hints, default=start + 1) - start
+        while not cap or success.concurrency < cap:
+            probe = min(start + distance, cap) if cap else start + distance
+            self.logger.info("确认结果改变搜索边界：从已测通过%s向上探测%s",
+                             success.concurrency, probe,
+                             extra=self.decision_fields("boundary_rebuild", known_pass=success.concurrency,
+                                 next_concurrency=probe, next_action="probe_above_fresh_pass"))
+            result = self.evaluate(probe)
+            if not result.passed:
+                return self.binary_between(success, result)
+            success = result
+            distance *= 2
+        return success, None
+
+    def compatible_observation_points(self, state, lower, upper):
+        """Yield same-case hints without promoting exploratory evidence."""
+        states_by_concurrency = {}
+        for (profile, concurrency), observations in self.cache.items():
+            if not lower < concurrency <= upper or concurrency in self.unstable_points:
+                continue
+            if (profile, concurrency) != self.observation_key(concurrency):
+                # The same case already fixes the model, dataset and SLA.
+                # A larger confirmation workload cannot inherit its probe
+                # priority from the shorter exploratory execution.
+                if (profile != "explore" or self.profile != "confirm"
+                        or calculate_num_prompts(concurrency, self.case.request_multiplier)
+                        < self.case.confirm_min_requests):
+                    continue
+            states_by_concurrency.setdefault(concurrency, set()).update(item.state for item in observations)
+        return (concurrency for concurrency, states in states_by_concurrency.items() if states == {state})
 
     def find_recovery_anchor(self, failing_concurrency):
         half = max(self.case.floor_concurrency, failing_concurrency // 2)
-        # Keep the optional probe from contradicting a resumable confirmation.
-        return max(
-            (concurrency for (profile, concurrency), observations in self.cache.items()
-             if half < concurrency < failing_concurrency
-             and (profile, concurrency) == self.observation_key(concurrency)
-             and not self.confirmation_trials.get(concurrency)
-             and concurrency not in self.unstable_points
-             and observations and all(result.state == "PASS" for result in observations)),
-            default=None,
-        )
+        # Leave existing confirmation sequences to the normal boundary path.
+        return max((cc for cc in self.compatible_observation_points("PASS", half, failing_concurrency - 1)
+                    if not self.confirmation_trials.get(cc)), default=None)
 
     def recover_stable(self, rejected):
         """Confirm the adjacent lower point, then rebuild the bracket if needed.
@@ -1413,6 +1523,18 @@ class PeakSearcher:
                     tried_anchor = True
                     anchor = self.find_recovery_anchor(failure.concurrency)
                     if anchor is not None:
+                        if failure.concurrency - anchor <= self.case.precision:
+                            self.confirmation_candidate = anchor
+                            self.logger.info("稳定点恢复：并发%s已接近失败端%s，直接开始独立确认",
+                                             anchor, failure.concurrency,
+                                             extra=self.decision_fields("recovery_probe", known_fail=failure.concurrency,
+                                                 next_concurrency=anchor, next_action="confirm_recovery_anchor",
+                                                 observation_source="fresh_measurement"))
+                            result = self.confirm(anchor, "PASS")
+                            if result.passed:
+                                return result, failure
+                            failure = result
+                            continue
                         self.logger.info("稳定点恢复：并发%s下方曾通过点%s，先运行一轮新测量",
                                          failure.concurrency, anchor,
                                          extra=self.decision_fields("recovery_probe", known_fail=failure.concurrency,
@@ -1456,20 +1578,31 @@ class PeakSearcher:
                 candidate, failure = self.recover_stable(candidate_check)
                 recovered = True
                 if candidate is None:
-                    return None
-                candidate, failure = self.binary_between(candidate, failure)
+                    candidate, failure = self.resume_above(failure)
+                else:
+                    candidate, failure = self.binary_between(candidate, failure)
                 continue
             if failure is None:
                 self.termination, self.reason = "capped", "configured hard cap passed; higher failure not observed"
                 return candidate_check
             failure_check = self.confirm(failure.concurrency, "SLO_FAIL")
             if failure_check.passed:
-                # The stronger measurement changed the exploratory boundary.
-                # Keep the confirm profile permanently; do not reuse short data.
-                return None
+                # Its fresh PASS is the new lower search bound. Never reopen
+                # the original window or assume the next failure is confirmed.
+                candidate, failure = self.resume_above(failure_check)
+                continue
             if failure.concurrency - candidate.concurrency > self.case.precision:
                 candidate, failure = self.binary_between(candidate_check, failure_check)
                 continue
+            higher_pass = min(
+                (cc for cc, trials in self.confirmation_trials.items()
+                 if cc > failure_check.concurrency and any(trial.passed for trial in trials)),
+                default=None,
+            )
+            if higher_pass is not None:
+                self.unstable_points.add(higher_pass)
+                raise SearchStop("unstable", "fresh higher pass contradicts confirmed lower failure at "
+                                 + str(failure_check.concurrency))
             if recovered and original_failure is not None and original_failure.concurrency > failure.concurrency:
                 # A single fresh check guards a previously observed higher
                 # failure after recovery moved the boundary. It is not counted
@@ -1503,28 +1636,25 @@ class PeakSearcher:
 
     def search(self):
         try:
-            while True:
-                cap = self.config.auto_expand_max_concurrency
-                upper = min(self.case.max_concurrency, cap) if cap else self.case.max_concurrency
-                lower = min(self.case.min_concurrency, upper)
-                success, failure = self.probe_window(lower, upper)
-                if success is None and lower > self.case.floor_concurrency:
-                    success, lower_failure = self.probe_window(self.case.floor_concurrency, lower - 1)
-                    if lower_failure is not None:
-                        failure = lower_failure
-                if success is None:
-                    floor_result = self.confirm(self.case.floor_concurrency, "SLO_FAIL")
-                    if not floor_result.passed:
-                        self.termination, self.reason = "no_pass", "no passing point found; hard floor independently reconfirmed"
-                        return None, self.history
-                    continue
-                if failure is None:
-                    success, failure = self.find_upward_failure(success)
-                if failure is not None:
-                    success, failure = self.binary_between(success, failure)
-                confirmed = self.confirm_boundary(success, failure)
-                if confirmed is not None:
-                    return confirmed, self.history
+            cap = self.config.auto_expand_max_concurrency
+            upper = min(self.case.max_concurrency, cap) if cap else self.case.max_concurrency
+            lower = min(self.case.min_concurrency, upper)
+            success, failure = self.probe_window(lower, upper, probe_soft_floor=lower > self.case.floor_concurrency)
+            if success is None and lower > self.case.floor_concurrency:
+                success, lower_failure = self.probe_window(self.case.floor_concurrency, lower - 1)
+                if lower_failure is not None:
+                    failure = lower_failure
+            if success is None:
+                floor_result = self.confirm(self.case.floor_concurrency, "SLO_FAIL")
+                if not floor_result.passed:
+                    self.termination, self.reason = "no_pass", "no passing point found; hard floor independently reconfirmed"
+                    return None, self.history
+                success, failure = self.resume_above(floor_result)
+            elif failure is None:
+                success, failure = self.find_upward_failure(success)
+            if failure is not None:
+                success, failure = self.binary_between(success, failure)
+            return self.confirm_boundary(success, failure), self.history
         except SearchStop as stop:
             self.termination, self.reason = stop.termination, stop.reason
         except KeyboardInterrupt:
@@ -1557,7 +1687,7 @@ class PeakSearcher:
             values = [counts.get(key) for counts in completed]
             return sum(values) if values and all(type(value) is int and value >= 0 for value in values) else None
         return dict(
-            algorithm="window-bisection-fresh-confirmation-v2",
+            algorithm="sla-guided-bisection-fresh-confirmation-v3",
             termination=self.termination, reason=self.reason,
             profile=self.profile, trial_count=len(self.history),
             elapsed_seconds=time.monotonic() - self.started,

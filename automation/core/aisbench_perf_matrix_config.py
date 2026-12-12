@@ -2,6 +2,8 @@ import importlib.util
 import os
 import sys
 
+from aisbench_configuration import DEFAULT_PEAK_CONFIRM_RUNS
+
 sys.dont_write_bytecode = True
 
 
@@ -73,7 +75,7 @@ DEFAULT_CASE = {
     "args": {},
     "forward_args": [],
     "precision": 1,
-    "confirm_runs": 3,
+    "confirm_runs": DEFAULT_PEAK_CONFIRM_RUNS,
     "confirm_min_requests": 100,
     "max_trials": 40,
     "trial_timeout": 1800,

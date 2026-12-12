@@ -15,9 +15,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 IMAGE = 'ghcr.io/aisbench/aisbench_benchmark:v3.1-20261013-master-openeuler24.03-py311'
+DEFAULT_PEAK_CONFIRM_RUNS = 2
 PEAK_NEW_DEFAULTS = {
     'PEAK_PRECISION': ('1', 'peak_precision', 'precision'),
-    'PEAK_CONFIRM_RUNS': ('3', 'peak_confirm_runs', 'confirm-runs'),
+    'PEAK_CONFIRM_RUNS': (str(DEFAULT_PEAK_CONFIRM_RUNS), 'peak_confirm_runs', 'confirm-runs'),
     'PEAK_CONFIRM_MIN_REQUESTS': ('100', 'peak_confirm_min_requests', 'confirm-min-requests'),
     'PEAK_MAX_TRIALS': ('40', 'peak_max_trials', 'max-trials'),
     'PEAK_TRIAL_TIMEOUT': ('1800', 'peak_trial_timeout', 'trial-timeout'),
