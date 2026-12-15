@@ -1,6 +1,6 @@
 # AISBench 自动化压测工具
 
-版本：[v2026.12.09](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.09) · 发布分支：`release/v2026.12.09`
+[v2026.12.15](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.15) · 发布分支 `release/v2026.12.15`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
@@ -8,7 +8,9 @@
 
 原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
 
-本版基于 v2026.12.08。摸高的 `PEAK_SLA_METRIC` 支持 `avg`、`p50`、`p75`、`p90`、`p99`，默认使用均值。合并 CSV 在原 29 列之后追加对应主测窗口的 Min、Max、Median（P50）、P75、P90、P99。TTFT 和 TPOT 的 P90 沿用原列，标准性能表共 75 列。每任务的 `all_results.csv` 保留 23 列。
+本版基于 v2026.12.12。自动生成的普通 `normal` 摸高在探索、确认和重试时逐轮生成数据，并为每次主测配置独立的 `cache_salt`，用于 vLLM 的跨轮缓存隔离。要验收零缓存命中，可启用 `strict_cold_cache=true` 并核对 Prefill 缓存计数。
+
+摸高的 `PEAK_SLA_METRIC` 支持 `avg`、`p50`、`p75`、`p90`、`p99`，默认使用均值。合并 CSV 在原 29 列之后追加对应主测窗口的 Min、Max、Median（P50）、P75、P90、P99。TTFT 和 TPOT 的 P90 沿用原列，标准性能表共 75 列。每任务的 `all_results.csv` 保留 23 列。
 
 上一版的稳态统计、定向预热、缓存指标和失败结果索引修复随本版保留：
 
@@ -20,7 +22,7 @@
 ## 获取版本
 
 ```bash
-git clone --branch v2026.12.09 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+git clone --branch v2026.12.15 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
 cd aisbench_auto_tools_prefix
 ```
 
@@ -176,6 +178,8 @@ bash run_benchmark.sh --console summary ./service.env
 更换镜像、上游或模型后，应重新检查请求参数、运行流程，并将 CSV 与对应原始结果核对。运行模块保留结果核对入口，使用方法见 [验证与发布](automation/README.md#验证与发布)。
 
 ## 验证范围
+
+v2026.12.15 完成了逐轮生成、请求隔离、严格冷缓存、历史 SLA 和中断汇总的本地回归。模拟的 100 并发摸高包含一次探索和两次确认，每轮 400 条输入。另用锁定原生脚本与客户端替身核对数据生成、请求配置和原生结果解析。真实服务的缓存命中率和延迟仍需实测。
 
 v2026.12.09 使用历史全程及稳态原生结果回放新增 SLA 与合并 CSV，覆盖固定测试、摸高探索、复测及最终结果。原有列逐项对照，任务 CSV 按字节核对。P50、P75、P99 的 SLA 功能验收使用历史数据回放。
 

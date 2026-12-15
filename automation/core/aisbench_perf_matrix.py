@@ -832,7 +832,8 @@ def run_single_evaluation(
     report = execute_native(BASE_DIR, run_dir, command[2:],
                             timeout=execution_timeout,
                             failed_req_limit=config.failed_req_limit,
-                            python_bin=config.python_bin, native_script=AISBENCH_TEST_SCRIPT)
+                            python_bin=config.python_bin, native_script=AISBENCH_TEST_SCRIPT,
+                            isolate_generated_normal=True)
     state, reason = report["state"], report["reason"]
     main_scopes = report["main_scopes"]
     if state == "PASS":

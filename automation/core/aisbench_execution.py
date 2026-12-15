@@ -34,6 +34,7 @@ from aisbench_result_adapter import (read_last_result, read_accuracy_scope,
                                      read_stage_result, validate_stable_scope)
 _ACTIVE_PROCESSES = []
 _CONSOLE_FAILURES = {}
+PEAK_PRIVATE_DATASET = "disabled_for_peak_trial"
 
 
 def disable_console_mirror(descriptor, error):
@@ -422,12 +423,11 @@ def prepare_accuracy_dataset(native_root, evidence_dir, arguments, source_root):
         raise
 
 
-def configure_dataset_profile(native_root, evidence_dir, arguments, source_root):
+def configure_dataset_profile(native_root, evidence_dir, arguments, source_root, *, fresh=False):
     """Namespace native caches by effective input-generation parameters.
 
-    Native normal-cache filenames omit seed and length distributions.  Changing
-    only the private copied config prevents those false hits, while a stable
-    directory preserves native cache reuse for identical input profiles.
+    Match reusable datasets to their full generation profile. A peak trial can
+    instead use an empty directory reserved for that trial.
     """
     try:
         config = importlib.import_module("config")
@@ -501,14 +501,16 @@ def configure_dataset_profile(native_root, evidence_dir, arguments, source_root)
     cache_root = cache_root.resolve()
     if cache_root == source_root or source_root in cache_root.parents or cache_root == native_root or native_root in cache_root.parents:
         cache_root = evidence_dir.parent / "dataset_cache"
-    directory = (cache_root / "profiles" / fingerprint).resolve()
+    directory = (evidence_dir / "generated_dataset" if fresh else
+                 cache_root / "profiles" / fingerprint).resolve()
     if directory == source_root or source_root in directory.parents or directory == native_root or native_root in directory.parents:
         raise ValueError("input cache profile must stay outside native source")
     preexisting = directory.is_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=not fresh)
     profile = dict(schema_version=1, mode="generated", fingerprint=fingerprint, parameters=parameters,
                    directory=str(directory), profile_directory_preexisted=preexisting,
-                   cache_applied=True, native_cache_reuse="unchanged_within_profile")
+                   cache_applied=not fresh,
+                   native_cache_reuse=PEAK_PRIVATE_DATASET if fresh else "unchanged_within_profile")
     atomic_json(evidence_dir / "dataset_profile.json", profile)
     atomic_json(directory / "dataset_profile.json", dict(schema_version=1, fingerprint=fingerprint, parameters=parameters))
     # This file is already a per-trial copy.  Keep the imported module and its
@@ -665,6 +667,8 @@ def collect_subtask_diagnostics(scope, parser_log):
 
 
 def classify_scope(scope, failed_limit, test_type):
+    if scope.get("state") == "ERROR":
+        return scope
     if scope["return_code"] != 0:
         scope.update(state="ERROR", reason="benchmark process exited " + str(scope["return_code"]))
         return scope
@@ -1046,6 +1050,43 @@ def validate_strict_cold_arguments(arguments):
         raise ValueError("strict cold cache requires generated normal performance data with a zero prefix ratio")
 
 
+class _CacheSalt:
+    """Assign a new salt to each managed benchmark call's private API config."""
+
+    def __init__(self):
+        self.last_salt = None
+
+    def set_for_round(self):
+        path = Path('temp_api.py')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("cache isolation needs a generated, private API config")
+        source = path.read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        candidates = [node.value for node in ast.walk(tree)
+                      if isinstance(node, ast.keyword) and node.arg == 'generation_kwargs']
+        if (len(candidates) != 1 or not isinstance(candidates[0], ast.Call)
+                or not isinstance(candidates[0].func, ast.Name) or candidates[0].func.id != 'dict'
+                or candidates[0].args or source.count('generation_kwargs=dict(') != 1):
+            raise ValueError("cache isolation cannot identify the generation_kwargs dictionary")
+        keywords = [node for node in candidates[0].keywords if node.arg == 'cache_salt']
+        salt = uuid.uuid4().hex
+        before = file_digest(path)
+        if keywords:
+            if (len(keywords) != 1 or self.last_salt is None
+                    or ast.literal_eval(keywords[0].value) != self.last_salt):
+                raise ValueError("cache isolation found an unowned cache_salt")
+            old = 'cache_salt=' + repr(self.last_salt)
+            if source.count(old) != 1:
+                raise ValueError("cache isolation found unexpected cache_salt formatting")
+            source = source.replace(old, 'cache_salt=' + repr(salt), 1)
+        else:
+            source = source.replace('generation_kwargs=dict(', 'generation_kwargs=dict(cache_salt=' + repr(salt) + ', ', 1)
+        path.write_text(source, encoding='utf-8')
+        self.last_salt = salt
+        return dict(cache_salt=salt, generated_api_file=str(path.resolve()),
+                    original_sha256=before, sha256=file_digest(path))
+
+
 class _StrictColdCacheHooks:
     """Retain managed cold-cache behavior outside the unmodified native tree.
 
@@ -1057,7 +1098,7 @@ class _StrictColdCacheHooks:
     def __init__(self, namespace, controller):
         self.namespace, self.controller = namespace, controller
         self.original_create = namespace['create_gsm8k_dataset']
-        self.last_salt = None
+        self.cache_salt = _CacheSalt()
         self.before = None
         self.dataset = None
 
@@ -1118,34 +1159,7 @@ class _StrictColdCacheHooks:
     def start_round(self, scope):
         if not self.dataset or self.dataset.get('state') != 'ready':
             raise ValueError("strict cold cache dataset was not independently prepared")
-        path = Path('temp_api.py')
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("strict cold cache generated API config is missing or linked")
-        source = path.read_text(encoding='utf-8')
-        tree = ast.parse(source)
-        candidates = [node.value for node in ast.walk(tree)
-                      if isinstance(node, ast.keyword) and node.arg == 'generation_kwargs']
-        if (len(candidates) != 1 or not isinstance(candidates[0], ast.Call)
-                or not isinstance(candidates[0].func, ast.Name) or candidates[0].func.id != 'dict'
-                or candidates[0].args or source.count('generation_kwargs=dict(') != 1):
-            raise ValueError("strict cold cache cannot identify the generation_kwargs dictionary")
-        keywords = [node for node in candidates[0].keywords if node.arg == 'cache_salt']
-        salt = uuid.uuid4().hex
-        before = file_digest(path)
-        if keywords:
-            if (len(keywords) != 1 or self.last_salt is None
-                    or ast.literal_eval(keywords[0].value) != self.last_salt):
-                raise ValueError("strict cold cache found an unowned cache_salt")
-            old = 'cache_salt=' + repr(self.last_salt)
-            if source.count(old) != 1:
-                raise ValueError("strict cold cache salt spelling changed unexpectedly")
-            source = source.replace(old, 'cache_salt=' + repr(salt), 1)
-        else:
-            source = source.replace('generation_kwargs=dict(', 'generation_kwargs=dict(cache_salt=' + repr(salt) + ', ', 1)
-        path.write_text(source, encoding='utf-8')
-        self.last_salt = salt
-        scope['strict_cold_request'] = dict(cache_salt=salt, generated_api_file=str(path.resolve()),
-                                           original_sha256=before, sha256=file_digest(path),
+        scope['strict_cold_request'] = dict(self.cache_salt.set_for_round(),
                                            dataset_sha256=self.dataset['sha256'])
         self.before = self.controller.snapshot(self.controller.endpoints)
 
@@ -1253,7 +1267,8 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
     return True
 
 
-def _child(native_root, evidence_dir, arguments, native_script, source_root=None):
+def _child(native_root, evidence_dir, arguments, native_script, source_root=None, *,
+           isolate_generated_normal=False):
     native_root, evidence_dir = Path(native_root).resolve(), Path(evidence_dir).resolve()
     if "--strict_cold_cache" in arguments:
         validate_strict_cold_arguments(arguments)
@@ -1270,12 +1285,16 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
     source_root = Path(source_root or native_root).resolve()
     generation_template = restore_generation_template(native_root, evidence_dir, source_root, arguments)
     arguments, accuracy_dataset = prepare_accuracy_dataset(native_root, evidence_dir, arguments, source_root)
-    dataset_profile = configure_dataset_profile(native_root, evidence_dir, arguments,
-                                               source_root)
-    original_run = subprocess.run
     accuracy = "--test_accuracy" in arguments
-    is_prefix = option(arguments, "--dataset_type", "normal") == "prefix_cache" and "--prefix_test" in arguments
     strict_cold = "--strict_cold_cache" in arguments
+    isolate_peak_inputs = (isolate_generated_normal and not accuracy and not strict_cold
+                           and option(arguments, "--dataset_type", "normal") == "normal"
+                           and option(arguments, "--dataset", "none") == "none")
+    dataset_profile = configure_dataset_profile(native_root, evidence_dir, arguments,
+                                               source_root, fresh=isolate_peak_inputs)
+    peak_salt = _CacheSalt() if dataset_profile.get("native_cache_reuse") == PEAK_PRIVATE_DATASET else None
+    original_run = subprocess.run
+    is_prefix = option(arguments, "--dataset_type", "normal") == "prefix_cache" and "--prefix_test" in arguments
 
     def observed_run(command, *positional, **keywords):
         is_benchmark = isinstance(command, str) and re.search(r"(^|[\s;&])ais_bench\b", command)
@@ -1342,6 +1361,14 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
                 raise ValueError("strict cold cache round requires managed request-isolation hooks")
             cold_hooks.start_round(scope)
         try:
+            if peak_salt is not None:
+                source_file = scope.get("dataset_source_file")
+                if (not source_file or Path(source_file).parent != Path(dataset_profile["directory"])
+                        or scope["planned_requests"] != int(option(arguments, "--data_num", "8192"))):
+                    raise ValueError("generated peak dataset is missing, incomplete, or outside its trial directory")
+                scope["peak_cache_isolation"] = dict(peak_salt.set_for_round(),
+                                                     dataset_sha256=file_digest(scope["dataset_file"]))
+                atomic_json(evidence_dir / "scopes.json", scopes)
             rc, _ = stream_process(command, native_root, scope["stdout_log"], scope["stderr_log"],
                                    echo=True, group=True, shell=keywords.get("shell", False),
                                    tee_paths=[native_root / name for name in ("aisbench.log", "aisbench_all.log")] if split_streams else (),
@@ -1454,7 +1481,7 @@ def verify_cold_cache(scope, cache_metrics):
 
 
 def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed_req_limit=0,
-                   python_bin=None, native_script=None, echo=True):
+                   python_bin=None, native_script=None, echo=True, isolate_generated_normal=False):
     started_monotonic = time.monotonic()
     if not math.isfinite(float(timeout)) or float(timeout) <= 0:
         raise ValueError("trial timeout must be a finite positive number")
@@ -1481,7 +1508,10 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
     command = [python_bin or sys.executable, str(Path(__file__).resolve()), "--_child",
                "--native-root", str(working_root), "--evidence-dir", str(evidence_dir),
                "--source-root", str(native_root),
-               "--native-script", str(working_script), "--", *map(str, arguments)]
+               "--native-script", str(working_script)]
+    if isolate_generated_normal:
+        command.append("--_isolate-generated-normal")
+    command.extend(["--", *map(str, arguments)])
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     try:
         working_root.mkdir()
@@ -1516,7 +1546,8 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
         scopes_path = evidence_dir / "scopes.json"
         scopes = json.loads(scopes_path.read_text(encoding="utf-8")) if scopes_path.exists() else []
         # Compatibility for standalone native-like wrappers that do not launch ais_bench.
-        if not scopes and rc == 0 and (working_root / "aisbench_result.csv").is_file():
+        peak_isolation_expected = report.get("dataset_profile", {}).get("native_cache_reuse") == PEAK_PRIVATE_DATASET
+        if not scopes and rc == 0 and not peak_isolation_expected and (working_root / "aisbench_result.csv").is_file():
             csv_path = evidence_dir / "aisbench_result.csv"
             shutil.copy2(working_root / "aisbench_result.csv", csv_path)
             scopes = [dict(scope_id="scope_001", phase="main", return_code=rc, result_csv=str(csv_path),
@@ -1548,6 +1579,11 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
                 report["reason"] = "generation template compatibility rejected: " + report["generation_template"]["reason"]
             if report.get("accuracy_dataset", {}).get("state") == "invalid":
                 report["reason"] = report["accuracy_dataset"]["reason"]
+            if not timed_out and peak_isolation_expected:
+                failure = next((scope for scope in scopes
+                                if scope["state"] == "ERROR" and not scope.get("peak_cache_isolation")), None)
+                if failure is not None:
+                    report["reason"] = failure["reason"]
         elif not main:
             report.update(state="INVALID", reason="no main measurement scope")
         else:
@@ -1587,12 +1623,14 @@ def main():
     parser.add_argument("--source-root", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="print full machine-readable report; default prints a concise summary")
     parser.add_argument("--_child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_isolate-generated-normal", action="store_true", help=argparse.SUPPRESS)
     args, arguments = parser.parse_known_args()
     if arguments[:1] == ["--"]:
         arguments = arguments[1:]
     if args._child:
         _child(args.native_root, args.evidence_dir, arguments,
-               Path(args.native_script or Path(args.native_root) / "aisbench_test.py"), args.source_root)
+               Path(args.native_script or Path(args.native_root) / "aisbench_test.py"), args.source_root,
+               isolate_generated_normal=args._isolate_generated_normal)
         return 0
     if not args.timeout > 0 or args.failed_req_limit < 0:
         parser.error("timeout must be positive and failed-req-limit nonnegative")
