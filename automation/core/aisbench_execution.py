@@ -1267,8 +1267,15 @@ def _run_native_with_cache_metrics(native_script, evidence_dir, scopes=None):
     return True
 
 
+def generated_zero_prefix(arguments):
+    return (option(arguments, "--dataset_type", "normal") == "prefix_cache"
+            and option(arguments, "--dataset", "none") == "none"
+            and "--test_accuracy" not in arguments
+            and float(str(option(arguments, "--repeat_rate", "0")).strip().rstrip("%")) == 0)
+
+
 def _child(native_root, evidence_dir, arguments, native_script, source_root=None, *,
-           isolate_generated_normal=False):
+           isolate_generated_normal=False, isolate_zero_prefix=False):
     native_root, evidence_dir = Path(native_root).resolve(), Path(evidence_dir).resolve()
     if "--strict_cold_cache" in arguments:
         validate_strict_cold_arguments(arguments)
@@ -1288,7 +1295,8 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
     accuracy = "--test_accuracy" in arguments
     strict_cold = "--strict_cold_cache" in arguments
     isolate_peak_inputs = (isolate_generated_normal and not accuracy and not strict_cold
-                           and option(arguments, "--dataset_type", "normal") == "normal"
+                           and (option(arguments, "--dataset_type", "normal") == "normal"
+                                or (isolate_zero_prefix and generated_zero_prefix(arguments)))
                            and option(arguments, "--dataset", "none") == "none")
     dataset_profile = configure_dataset_profile(native_root, evidence_dir, arguments,
                                                source_root, fresh=isolate_peak_inputs)
@@ -1361,7 +1369,7 @@ def _child(native_root, evidence_dir, arguments, native_script, source_root=None
                 raise ValueError("strict cold cache round requires managed request-isolation hooks")
             cold_hooks.start_round(scope)
         try:
-            if peak_salt is not None:
+            if peak_salt is not None and phase == "main":
                 source_file = scope.get("dataset_source_file")
                 if (not source_file or Path(source_file).parent != Path(dataset_profile["directory"])
                         or scope["planned_requests"] != int(option(arguments, "--data_num", "8192"))):
@@ -1481,7 +1489,7 @@ def verify_cold_cache(scope, cache_metrics):
 
 
 def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed_req_limit=0,
-                   python_bin=None, native_script=None, echo=True, isolate_generated_normal=False):
+                   python_bin=None, native_script=None, echo=True, isolate_generated_normal=False, isolate_zero_prefix=False):
     started_monotonic = time.monotonic()
     if not math.isfinite(float(timeout)) or float(timeout) <= 0:
         raise ValueError("trial timeout must be a finite positive number")
@@ -1511,6 +1519,8 @@ def execute_native(native_root, evidence_dir, arguments, *, timeout=1800, failed
                "--native-script", str(working_script)]
     if isolate_generated_normal:
         command.append("--_isolate-generated-normal")
+    if isolate_zero_prefix:
+        command.append("--_isolate-zero-prefix")
     command.extend(["--", *map(str, arguments)])
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     try:
@@ -1624,13 +1634,14 @@ def main():
     parser.add_argument("--json", action="store_true", help="print full machine-readable report; default prints a concise summary")
     parser.add_argument("--_child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_isolate-generated-normal", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_isolate-zero-prefix", action="store_true", help=argparse.SUPPRESS)
     args, arguments = parser.parse_known_args()
     if arguments[:1] == ["--"]:
         arguments = arguments[1:]
     if args._child:
         _child(args.native_root, args.evidence_dir, arguments,
                Path(args.native_script or Path(args.native_root) / "aisbench_test.py"), args.source_root,
-               isolate_generated_normal=args._isolate_generated_normal)
+               isolate_generated_normal=args._isolate_generated_normal, isolate_zero_prefix=args._isolate_zero_prefix)
         return 0
     if not args.timeout > 0 or args.failed_req_limit < 0:
         parser.error("timeout must be positive and failed-req-limit nonnegative")

@@ -17,7 +17,8 @@ import tempfile
 import threading
 import time
 import uuid
-from aisbench_configuration import PEAK_NEW_DEFAULTS, PEAK_SLA_COLUMNS, build_plan, effective_environment, read_scenarios
+from aisbench_configuration import (PEAK_NEW_DEFAULTS, PEAK_SLA_COLUMNS, build_plan, effective_environment,
+                                    effective_limit, read_scenarios)
 from aisbench_logging import REDACTOR, timestamp, validate_output_path, private_binary
 from aisbench_result_adapter import (CANONICAL_COLUMNS, NATIVE_SLA_COLUMNS, SUMMARY_COLUMNS, selected_measurement,
                                      validate_peak_percentile_selection)
@@ -342,7 +343,9 @@ class Worker:
             context.update(initial_concurrency_range=[scene.get('min_cc'), scene.get('max_cc')],
                            request_multiplier=scene.get('multiplier'),
                            ttft_limit=scene.get('ttft'), tpot_limit=scene.get('tpot'),
-                           slo_tolerance=tolerance, hard_cap=self.values['PEAK_HARD_CAP'])
+                           slo_tolerance=tolerance, ttft_tolerance=scene.get('ttft_tolerance', tolerance),
+                           tpot_tolerance=scene.get('tpot_tolerance', tolerance),
+                           hard_cap=self.values['PEAK_HARD_CAP'])
         return context
 
     def outcome_counts(self):
@@ -353,7 +356,7 @@ class Worker:
                       non_success=sum(not item['passed'] for item in outcomes),
                       fixed_passed=sum(item['kind'] == 'fixed' and item['passed'] for item in outcomes),
                       fixed_failed=sum(item['kind'] == 'fixed' and not item['passed'] for item in outcomes))
-        for status in ('peak', 'peak_confirmed', 'peak_capped', 'peak_budget', 'peak_unstable',
+        for status in ('peak', 'peak_estimated', 'peak_confirmed', 'peak_capped', 'peak_budget', 'peak_unstable',
                        'peak_error', 'peak_request_error', 'peak_no_pass', 'peak_cancelled',
                        'peak_mixed', 'execution_error', 'cancelled'):
             counts[status] = sum(item['status'] == status for item in outcomes)
@@ -754,9 +757,11 @@ class Worker:
         self.runtime(False)
         tag = self.run_id + '_' + str(self.index)
         tolerance = float(scene.get('slo_tolerance', 0))
+        ttft_tolerance = float(scene.get('ttft_tolerance', tolerance))
+        tpot_tolerance = float(scene.get('tpot_tolerance', tolerance))
         self.log('peak_start', f"摸高：初始{scene['min_cc']}..{scene['max_cc']}，首轮取区间中点；"
                  f"基础阈值TTFT≤{scene['ttft']}s、TPOT≤{scene['tpot']}ms；"
-                 f"SLO容差={tolerance:.1%}；硬顶={self.values['PEAK_HARD_CAP']}；性能统计模式={self.values['PERF_SUMMARIZER']}",
+                 f"TTFT容差={ttft_tolerance * 100:g}%，TPOT容差={tpot_tolerance * 100:g}%；硬顶={self.values['PEAK_HARD_CAP']}；性能统计模式={self.values['PERF_SUMMARIZER']}",
                  confirm_runs=scene.get('peak_confirm_runs'),
                  confirm_min_requests=scene.get('peak_confirm_min_requests'))
         self.cache_metrics_plan(scene)
@@ -765,6 +770,7 @@ class Worker:
             '--min-concurrency', str(scene['min_cc']), '--max-concurrency', str(scene['max_cc']), '--request-multiplier', str(scene['multiplier']),
             '--request-rate', scene['request_rate'], '--ttft-limit', str(scene['ttft']), '--tpot-limit', str(scene['tpot']),
             '--slo-tolerance', str(tolerance),
+            '--ttft-tolerance', str(ttft_tolerance), '--tpot-tolerance', str(tpot_tolerance),
             '--wait-seconds', str(scene['wait']), '--failed-req-limit', self.values['FAILED_REQ_LIMIT'],
             '--npu_num', self.values['NPU_NUM'], '--repeat-rate', scene['repeat_rate'], *scene['extra_args']]
         sla_metric = self.values.get('PEAK_SLA_METRIC', 'avg')
@@ -892,8 +898,8 @@ class Worker:
                 actual_tpot = trial.get(trial.get('tpot_column', 'TPOT avg'), '')
                 actual_tpot = str(actual_tpot) + 'ms' if actual_tpot != '' else '无适用测量'
                 profile = '确认复测' if trial.get('profile') == 'confirm' else '区间搜索'
-                ttft_limit = f"基础阈值{scene['ttft']}s，容差上限{scene['ttft'] * (1 + tolerance):g}s" if scene['ttft'] > 0 else '此项SLO未启用'
-                tpot_limit = f"基础阈值{scene['tpot']}ms，容差上限{scene['tpot'] * (1 + tolerance):g}ms" if scene['tpot'] > 0 else '此项SLO未启用'
+                ttft_limit = f"基础阈值{scene['ttft']}s，容差上限{effective_limit(scene['ttft'], ttft_tolerance):g}s" if scene['ttft'] > 0 else '此项SLO未启用'
+                tpot_limit = f"基础阈值{scene['tpot']}ms，容差上限{effective_limit(scene['tpot'], tpot_tolerance):g}ms" if scene['tpot'] > 0 else '此项SLO未启用'
                 round_fields = dict(evidence=str(file), trial_id=trial.get('trial_id', ''),
                     sequence_id=trial.get('sequence_id'), selected_scope_id=scope.get('scope_id', ''),
                     profile=trial.get('profile', ''), configured_concurrency=trial.get('concurrency'),
@@ -951,7 +957,7 @@ class Worker:
             reference = row.get('evaluation_file', '')
             evaluation, scope = self.evaluation(Path(reference)) if reference else ({}, {})
             report_file = str(path)
-            if uses_native_percentile and status in {'peak_confirmed', 'peak_capped'}:
+            if uses_native_percentile and status in {'peak_estimated', 'peak_confirmed', 'peak_capped'}:
                 try:
                     if (evaluation.get('state') != 'PASS' or not scope
                             or evaluation.get('trial_id') != row.get('selected_trial_id')):
@@ -960,7 +966,7 @@ class Worker:
                 except ValueError as error:
                     status, scope, report_file = 'peak_error', {}, ''
                     row = dict(reason='SLA 证据复核失败：' + str(error), termination='sla_evidence_invalid')
-            successful = successful and status in {'peak_confirmed', 'peak_capped'}
+            successful = successful and status in {'peak_estimated', 'peak_confirmed', 'peak_capped'}
             final_rows.append((row, status, dict(evaluation_file=reference, scope=scope, report_file=report_file,
                 selected_trial_id=row.get('selected_trial_id', ''), termination_reason=row.get('termination', ''))))
             reason = row.get('reason') or '最终报告未提供具体原因，需核查选中作用域和搜索轨迹'
@@ -974,13 +980,13 @@ class Worker:
             else:
                 message = (f"摸高结束：{status}；配置并发={row.get('concurrency') or '未确认'}；"
                            f"实测平均并发={row.get('cc') or '无适用测量'}；说明={reason}；详细记录={path}")
-            level = ('INFO' if status in {'peak_confirmed', 'peak_capped'} else
+            level = ('INFO' if status in {'peak_estimated', 'peak_confirmed', 'peak_capped'} else
                      'WARNING' if status in {'peak_unstable', 'peak_budget', 'peak_no_pass', 'peak_cancelled'} else 'ERROR')
-            if rc != 0 and status in {'peak_confirmed', 'peak_capped'}:
+            if rc != 0 and status in {'peak_estimated', 'peak_confirmed', 'peak_capped'}:
                 reason = f'工具退出码={rc}，报告记录状态={status}；{reason}'
                 message = f'摸高调用未成功：{reason}；保留报告中的测量记录；详细记录={path}'
                 level = 'ERROR'
-            outcome = dict(status=status, passed=rc == 0 and status in {'peak_confirmed', 'peak_capped'},
+            outcome = dict(status=status, passed=rc == 0 and status in {'peak_estimated', 'peak_confirmed', 'peak_capped'},
                 reason=reason, selected_concurrency=row.get('concurrency'),
                 actual_concurrency=row.get('cc', ''), selected_trial_id=row.get('selected_trial_id', ''),
                 selected_scope_id=scope.get('scope_id', ''), evaluation_file=reference,

@@ -13,16 +13,18 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aisbench_artifact_archive import write_archive_manifest
-from aisbench_configuration import DEFAULT_PEAK_CONFIRM_RUNS
+from aisbench_configuration import DEFAULT_PEAK_CONFIRM_RUNS, effective_limit, tolerance_setting
 from aisbench_result_adapter import (
+    _full_request_counts,
     NATIVE_SLA_COLUMNS, invalid_result_reason, normalize_scope_row, read_last_result, read_sla_percentiles,
     selected_measurement, validate_stable_scope,
 )
-from aisbench_execution import execute_native, atomic_json, request_count_file
+from aisbench_execution import execute_native, atomic_json, request_count_file, option, generated_zero_prefix
 sys.dont_write_bytecode = True
 
 
@@ -95,6 +97,19 @@ class SearchCase:
     invalid_retries: int = 1
     floor_concurrency: int = 1
     slo_tolerance: float = 0.0
+    ttft_tolerance: Optional[float] = None
+    tpot_tolerance: Optional[float] = None
+
+    def tolerances(self):
+        shared = tolerance_setting(self.slo_tolerance)
+        return dict(slo_tolerance=shared,
+                    ttft_tolerance=shared if self.ttft_tolerance is None else tolerance_setting(
+                        self.ttft_tolerance, "ttft_tolerance"),
+                    tpot_tolerance=shared if self.tpot_tolerance is None else tolerance_setting(
+                        self.tpot_tolerance, "tpot_tolerance"))
+
+    def strict(self):
+        return SearchCase(**dict(asdict(self), slo_tolerance=0.0, ttft_tolerance=0.0, tpot_tolerance=0.0))
 
     @property
     def slug(self) -> str:
@@ -167,6 +182,8 @@ def parse_args() -> Tuple[argparse.Namespace, List[str]]:
     parser.add_argument("--tpot-limit", type=float, default=None, help="override TPOT threshold, 0 disables the threshold")
     parser.add_argument("--slo-tolerance", type=float, default=None,
                         help="relative SLO threshold tolerance in [0,1]; 0 keeps strict limits")
+    parser.add_argument("--ttft-tolerance", type=float, default=None, help="relative TTFT tolerance in [0,1]")
+    parser.add_argument("--tpot-tolerance", type=float, default=None, help="relative TPOT tolerance in [0,1]")
     parser.add_argument("--wait-seconds", type=int, default=None, help="wait time after each run")
     parser.add_argument("--ttft-column", type=str, default=None, help="CSV column used for TTFT threshold evaluation")
     parser.add_argument("--tpot-column", type=str, default=None, help="CSV column used for TPOT threshold evaluation")
@@ -329,11 +346,18 @@ def finite_setting(value: Any, name: str) -> float:
     return result
 
 
-def tolerance_setting(value: Any) -> float:
-    result = finite_setting(value, "slo_tolerance")
-    if not 0 <= result <= 1:
-        raise ValueError("slo_tolerance must be between 0 and 1")
-    return result
+def case_tolerances(raw, defaults):
+    """Resolve one configuration layer at a time, with separate values taking precedence."""
+    values = dict(slo_tolerance=0.0, ttft_tolerance=None, tpot_tolerance=None)
+    for source in (defaults, raw):
+        for name in values:
+            key = "peak_" + name if "peak_" + name in source else name
+            if key not in source:
+                continue
+            if name == "slo_tolerance":
+                values.update(ttft_tolerance=None, tpot_tolerance=None)
+            values[name] = tolerance_setting(source[key], key)
+    return values
 
 
 def build_case(raw_case: Dict[str, Any], default_case: Dict[str, Any], index: int) -> SearchCase:
@@ -383,7 +407,7 @@ def build_case(raw_case: Dict[str, Any], default_case: Dict[str, Any], index: in
             if settings[key] <= 0:
                 raise ValueError(key + " must be positive")
         else:
-            settings[key] = integer_setting(value, key, 0 if key in {"invalid_retries", "confirm_min_requests"} else 1)
+            settings[key] = integer_setting(value, key, 0 if key in {"invalid_retries", "confirm_min_requests", "confirm_runs"} else 1)
     if settings["floor_concurrency"] > min_concurrency:
         raise ValueError("floor_concurrency must not exceed initial min_concurrency")
     return SearchCase(
@@ -399,8 +423,7 @@ def build_case(raw_case: Dict[str, Any], default_case: Dict[str, Any], index: in
         wait_seconds=wait_seconds,
         args=case_args,
         forward_args=forward_args,
-        slo_tolerance=tolerance_setting(raw_case.get("peak_slo_tolerance", raw_case.get("slo_tolerance",
-            merged.get("peak_slo_tolerance", merged.get("slo_tolerance", 0.0))))),
+        **case_tolerances(raw_case, default_case),
         **settings,
     )
 
@@ -447,6 +470,9 @@ def load_runner_config(args: argparse.Namespace, forwarded: Sequence[str]) -> Ru
     global_forward_args = list(getattr(module, "GLOBAL_FORWARD_ARGS", []) or [])
     default_case = dict(getattr(module, "DEFAULT_CASE", {}) or {})
     default_case.setdefault("slo_tolerance", getattr(module, "DEFAULT_SLO_TOLERANCE", 0.0))
+    for key in ("ttft_tolerance", "tpot_tolerance"):
+        if hasattr(module, "DEFAULT_" + key.upper()):
+            default_case.setdefault(key, getattr(module, "DEFAULT_" + key.upper()))
     search_cases = list(getattr(module, "SEARCH_CASES", []) or [])
     if not search_cases:
         if not default_case:
@@ -477,23 +503,14 @@ def load_runner_config(args: argparse.Namespace, forwarded: Sequence[str]) -> Ru
                 raise ValueError(f"--cases-json 第 {index} 项必须是对象")
             cases.append(build_case(dict(raw_case), default_case, index))
     elif cli_case_override_requested(args):
-        base_case = dict(default_case)
-        base_case.update(dict(search_cases[0] or {}))
-        overrides = dict(base_case)
-        overrides.update({
-            "name": args.case_name or base_case.get("name", "cli_case"),
-            "input_len": args.input_len if args.input_len is not None else base_case.get("input_len"),
-            "output_len": args.output_len if args.output_len is not None else base_case.get("output_len"),
-            "min_concurrency": args.min_concurrency if args.min_concurrency is not None else base_case.get("min_concurrency"),
-            "max_concurrency": args.max_concurrency if args.max_concurrency is not None else base_case.get("max_concurrency"),
-            "request_rate": args.request_rate if args.request_rate is not None else base_case.get("request_rate"),
-            "request_multiplier": args.request_multiplier if args.request_multiplier is not None else base_case.get("request_multiplier"),
-            "ttft_limit": args.ttft_limit if args.ttft_limit is not None else base_case.get("ttft_limit"),
-            "tpot_limit": args.tpot_limit if args.tpot_limit is not None else base_case.get("tpot_limit"),
-            "wait_seconds": args.wait_seconds if args.wait_seconds is not None else base_case.get("wait_seconds"),
-            "args": dict(base_case.get("args", {}) or {}),
-            "forward_args": list(base_case.get("forward_args", []) or []),
-        })
+        # Keep missing options absent so build_case can resolve defaults by layer.
+        overrides = dict(search_cases[0] or {})
+        overrides["name"] = args.case_name or overrides.get("name", default_case.get("name", "cli_case"))
+        for field_name in ("input_len", "output_len", "min_concurrency", "max_concurrency",
+                           "request_rate", "request_multiplier", "ttft_limit", "tpot_limit", "wait_seconds"):
+            value = getattr(args, field_name, None)
+            if value is not None:
+                overrides[field_name] = value
         cases.append(build_case(overrides, default_case, 1))
     else:
         for index, raw_case in enumerate(search_cases, start=1):
@@ -510,8 +527,12 @@ def load_runner_config(args: argparse.Namespace, forwarded: Sequence[str]) -> Ru
     for case in cases:
         tolerance = getattr(args, "slo_tolerance", None)
         if tolerance is not None:
-            case.slo_tolerance = tolerance
-        case.slo_tolerance = tolerance_setting(case.slo_tolerance)
+            case.slo_tolerance = tolerance_setting(tolerance)
+            case.ttft_tolerance = case.tpot_tolerance = None
+        for key in ("ttft_tolerance", "tpot_tolerance"):
+            value = getattr(args, key, None)
+            if value is not None:
+                setattr(case, key, tolerance_setting(value, key))
         for key in PEAK_SETTINGS:
             value = getattr(args, key, None)
             if value is not None:
@@ -522,7 +543,7 @@ def load_runner_config(args: argparse.Namespace, forwarded: Sequence[str]) -> Ru
                 if finite_setting(value, key) <= 0:
                     raise ValueError(key + " must be positive")
             else:
-                integer_setting(value, key, 0 if key in {"invalid_retries", "confirm_min_requests"} else 1)
+                integer_setting(value, key, 0 if key in {"invalid_retries", "confirm_min_requests", "confirm_runs"} else 1)
         if case.floor_concurrency > case.min_concurrency:
             raise ValueError("floor_concurrency exceeds initial minimum")
         if auto_expand_max_concurrency and auto_expand_max_concurrency < case.floor_concurrency:
@@ -621,6 +642,11 @@ def convert_ttft_ms_to_seconds(value_ms: float) -> float:
     return value_ms / 1000.0
 
 
+def ttft_limit_ms(limit_seconds: float) -> float:
+    """Compare in the native unit. Float division can push an exact tie over the limit."""
+    return float(Decimal(str(limit_seconds)).scaleb(3))
+
+
 def parse_request_count(log_path: Path, label: str) -> Optional[int]:
     """Compatibility API using the execution layer's shared counter grammar."""
     if not log_path or not Path(log_path).is_file():
@@ -644,9 +670,11 @@ def resolve_threshold_reason(case: SearchCase, csv_row: Dict[str, Any], ttft_col
     try:
         finite_setting(case.ttft_limit, "ttft_limit")
         finite_setting(case.tpot_limit, "tpot_limit")
-        tolerance = tolerance_setting(case.slo_tolerance)
-        effective_ttft = finite_setting(case.ttft_limit * (1 + tolerance), "effective_ttft_limit") if case.ttft_limit > 0 else case.ttft_limit
-        effective_tpot = finite_setting(case.tpot_limit * (1 + tolerance), "effective_tpot_limit") if case.tpot_limit > 0 else case.tpot_limit
+        tolerances = case.tolerances()
+        ttft_tolerance = tolerances["ttft_tolerance"]
+        tpot_tolerance = tolerances["tpot_tolerance"]
+        effective_ttft = effective_limit(case.ttft_limit, ttft_tolerance)
+        effective_tpot = effective_limit(case.tpot_limit, tpot_tolerance)
     except ValueError as error:
         return False, str(error), metrics
     if not metrics:
@@ -661,9 +689,9 @@ def resolve_threshold_reason(case: SearchCase, csv_row: Dict[str, Any], ttft_col
             return False, f"结果缺少 {ttft_column}", metrics
         ttft_value_seconds = convert_ttft_ms_to_seconds(ttft_value_ms)
         effective = effective_ttft
-        if ttft_value_seconds > effective:
-            return False, f"{ttft_column}={ttft_value_ms}ms（{ttft_value_seconds:.3f}s）超过有效限制 {effective}s（原限制 {case.ttft_limit}s，容差 {tolerance:g}）", metrics
-        if ttft_value_seconds > case.ttft_limit:
+        if ttft_value_ms > ttft_limit_ms(effective):
+            return False, f"{ttft_column}={ttft_value_ms}ms（{ttft_value_seconds:.3f}s）超过有效限制 {effective}s（原限制 {case.ttft_limit}s，容差 {ttft_tolerance:g}）", metrics
+        if ttft_value_ms > ttft_limit_ms(case.ttft_limit):
             tolerated.append(f"{ttft_column}={ttft_value_seconds:g}s，原限制 {case.ttft_limit:g}s，有效限制 {effective:g}s")
     if case.tpot_limit > 0:
         tpot_value = parse_metric_float(metrics.get(tpot_column, ""))
@@ -671,11 +699,11 @@ def resolve_threshold_reason(case: SearchCase, csv_row: Dict[str, Any], ttft_col
             return False, f"结果缺少 {tpot_column}", metrics
         effective = effective_tpot
         if tpot_value > effective:
-            return False, f"{tpot_column}={tpot_value}ms 超过有效限制 {effective}ms（原限制 {case.tpot_limit}ms，容差 {tolerance:g}）", metrics
+            return False, f"{tpot_column}={tpot_value}ms 超过有效限制 {effective}ms（原限制 {case.tpot_limit}ms，容差 {tpot_tolerance:g}）", metrics
         if tpot_value > case.tpot_limit:
             tolerated.append(f"{tpot_column}={tpot_value:g}ms，原限制 {case.tpot_limit:g}ms，有效限制 {effective:g}ms")
     if tolerated:
-        return True, "容差通过（相对阈值 " + format(tolerance, ".6g") + "）：" + "; ".join(tolerated), metrics
+        return True, (f"容差通过（TTFT {ttft_tolerance:g}，TPOT {tpot_tolerance:g}）：" + "; ".join(tolerated)), metrics
     return True, "满足阈值", metrics
 
 
@@ -688,10 +716,10 @@ def combine_strict_results(values):
 
 def slo_metadata(case, result, config):
     """Policy metadata accompanies raw metrics; it never changes their values."""
-    tolerance = tolerance_setting(case.slo_tolerance)
+    tolerances = case.tolerances()
     strict = None
     if result is not None and result.state in {"PASS", "SLO_FAIL", "UNSTABLE"} and result.metrics:
-        strict_case = SearchCase(**dict(asdict(case), slo_tolerance=0.0))
+        strict_case = case.strict()
         if not invalid_result_reason(result.metrics, (config.ttft_column, config.tpot_column)):
             strict = resolve_threshold_reason(strict_case, result.metrics, config.ttft_column, config.tpot_column)[0]
         main_scopes = [scope for scope in result.scopes if scope.get("phase") == "main"]
@@ -706,14 +734,16 @@ def slo_metadata(case, result, config):
                              else None)
                 values.append(value)
             strict = combine_strict_results(values)
-    return dict(slo_tolerance=tolerance,
-                effective_limits=dict(ttft_limit=finite_setting(case.ttft_limit * (1 + tolerance), "effective_ttft_limit") if case.ttft_limit > 0 else case.ttft_limit,
-                                      tpot_limit=finite_setting(case.tpot_limit * (1 + tolerance), "effective_tpot_limit") if case.tpot_limit > 0 else case.tpot_limit),
+    return dict(**tolerances,
+                effective_limits=dict(ttft_limit=effective_limit(case.ttft_limit, tolerances["ttft_tolerance"]),
+                                      tpot_limit=effective_limit(case.tpot_limit, tolerances["tpot_tolerance"])),
                 strict_slo_passed=strict)
 
 
 def validate_aisbench_arguments(tokens: Sequence[str]) -> None:
-    if any(str(token).split("=", 1)[0] in {"--slo-tolerance", "--slo_tolerance"} for token in tokens):
+    policy_options = {"--slo-tolerance", "--ttft-tolerance", "--tpot-tolerance",
+                      "--peak-slo-tolerance", "--peak-ttft-tolerance", "--peak-tpot-tolerance"}
+    if any(str(token).split("=", 1)[0].replace("_", "-") in policy_options for token in tokens):
         raise ValueError("slo_tolerance is a matrix policy; do not forward it to native AISBench")
     if "--test_accuracy" in tokens:
         raise ValueError("peak search cannot use test_accuracy; fixed-concurrency accuracy remains supported")
@@ -817,25 +847,64 @@ def confirmation_request_counts(scope, row):
     return int(success), int(failed), int(total)
 
 
+def failed_stable_counts(scope):
+    """Only recover the full logical request counts, never a latency or a passing verdict."""
+    if (scope.get("phase") != "main" or scope.get("measurement_stage") != "stable"
+            or scope.get("return_code") != 0 or scope.get("runner_errors")
+            or scope.get("planned_verified") is not True or type(scope.get("planned_requests")) is not int
+            or not scope.get("artifact_dir") or scope.get("strict_cold_cache")
+            or not str(scope.get("parse_error", "")).startswith("original stable metric has an invalid sample count: ")):
+        return None
+    base = Path(scope["artifact_dir"])
+    try:
+        paths = list((base / "experiment" / "performances").glob("*/*_details.jsonl"))
+        if len(paths) != 1 or base.resolve() not in paths[0].resolve().parents:
+            return None
+        full = _full_request_counts(paths[0])
+        if full["failed"] > 0 and full["total"] == scope["planned_requests"]:
+            return full
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
 def run_single_evaluation(
     case: SearchCase, config: RunnerConfig, case_dir: Path, sequence_id: int,
     concurrency: int, logger: logging.Logger, profile: str = "explore", timeout=None,
     timeout_source: str = "trial",
 ) -> EvaluationResult:
     num_prompts = calculate_num_prompts(concurrency, case.request_multiplier)
-    if profile == "confirm":
+    if profile == "confirm" or case.confirm_runs == 0:
         num_prompts = max(num_prompts, case.confirm_min_requests)
     run_dir = case_dir / f"run_{sequence_id:03d}_cc_{concurrency}_{profile}"
     command = build_run_command(config, case, concurrency, num_prompts)
     logger.info("开始执行 case=%s cc=%s requests/scope=%s profile=%s", case.name, concurrency, num_prompts, profile)
     execution_timeout = case.trial_timeout if timeout is None else timeout
+    seed_info = None
+    if case.confirm_runs == 0 and generated_zero_prefix(command[2:]):
+        # A fresh value for the original generator avoids correlated rows across attempts.
+        seed = uuid.uuid4().int & 0x7fffffff
+        seed_info = dict(configured=option(command[2:], "--seed", "1"), effective=seed)
+        command = command[:2] + dedupe_aisbench_cli_args(command[2:] + ["--seed", str(seed)])
     report = execute_native(BASE_DIR, run_dir, command[2:],
                             timeout=execution_timeout,
                             failed_req_limit=config.failed_req_limit,
                             python_bin=config.python_bin, native_script=AISBENCH_TEST_SCRIPT,
-                            isolate_generated_normal=True)
+                            isolate_generated_normal=True,
+                            **({"isolate_zero_prefix": True} if seed_info else {}))
     state, reason = report["state"], report["reason"]
     main_scopes = report["main_scopes"]
+    # An HTTP failure can make the native stable TPOT sample count unusable.
+    # Diagnose that failure from the full request stream, never from the stable subset.
+    if (case.confirm_runs == 0 and state == "INVALID" and report.get("return_code") == 0
+            and not report.get("timed_out") and len(main_scopes) == 1
+            and all(s.get("state") == "PASS" for s in report["scopes"] if s.get("phase") != "main")):
+        scope = main_scopes[0]
+        full = failed_stable_counts(scope)
+        if full is not None and full["failed"] > config.failed_req_limit:
+            scope.update(native_state=scope["state"], state="REQUEST_ERROR", failure_counts=full)
+            state = "REQUEST_ERROR"
+            reason = "full request failures verified; original data excluded: " + reason
     if state == "PASS":
         columns = (config.ttft_column, config.tpot_column)
         uses_native_percentile = any(column in NATIVE_SLA_COLUMNS for column in columns)
@@ -850,7 +919,7 @@ def run_single_evaluation(
                 invalid = invalid_result_reason(raw, columns)
             except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
                 raw, invalid = {}, 'original scope CSV unavailable: ' + str(error)
-            if (profile == "confirm" and case.confirm_min_requests > 0
+            if ((profile == "confirm" or case.confirm_runs == 0) and case.confirm_min_requests > 0
                     and (not invalid or not uses_native_percentile)):
                 try:
                     _, _, total = confirmation_request_counts(scope, raw)
@@ -866,8 +935,8 @@ def run_single_evaluation(
             else:
                 passed, why, _ = resolve_threshold_reason(case, raw, config.ttft_column, config.tpot_column)
                 scope.update(metric_state="PASS" if passed else "SLO_FAIL", metric_reason=why)
-                strict_case = SearchCase(**dict(asdict(case), slo_tolerance=0.0))
-                scope.update(slo_tolerance=case.slo_tolerance,
+                strict_case = case.strict()
+                scope.update(**case.tolerances(),
                              strict_slo_passed=resolve_threshold_reason(strict_case, raw, config.ttft_column, config.tpot_column)[0])
             outcomes.append(scope["metric_state"])
         if not outcomes:
@@ -901,6 +970,8 @@ def run_single_evaluation(
         timed_out=report.get("timed_out") is True,
         execution_timeout=execution_timeout, timeout_source=timeout_source,
     )
+    if seed_info is not None:
+        report["generated_zero_prefix_seed"] = seed_info
     # Keep execution details and searchable peak policy together in one document.
     report.update(peak_evaluation=asdict(result), state=state, reason=reason, profile=profile,
                   selected_scope_id=selected_scope_id, raw_row=row, selection_reason=selection_reason,
@@ -978,6 +1049,9 @@ class PeakSearcher:
         self.profile = "explore"
         self.started = time.monotonic()
         self.next_eval_at = self.started
+        self.request_retries = []
+        self.estimate = None
+        self.observed_failure = None
         self.confirmed_pass = {}
         self.confirmed_fail = {}
         self.confirmation_trials = {}
@@ -1038,7 +1112,7 @@ class PeakSearcher:
                 + "，原阈值=" + str(self.case.ttft_limit) + "s，有效阈值=" + str(limits["ttft_limit"]) + "s"
                 + "；TPOT[" + self.config.tpot_column + "]=" + (str(tpot) + "ms" if tpot is not None else "未取得可信值")
                 + "，原阈值=" + str(self.case.tpot_limit) + "ms，有效阈值=" + str(limits["tpot_limit"]) + "ms"
-                + "；相对容差=" + str(self.case.slo_tolerance)
+                + "；TTFT容差=" + str(policy["ttft_tolerance"]) + "，TPOT容差=" + str(policy["tpot_tolerance"])
                 + "；严格阈值判定=" + ({True: "通过", False: "未通过", None: "未知"}[policy["strict_slo_passed"]]))
 
     def complete_repeat_disagreement(self, result):
@@ -1092,6 +1166,41 @@ class PeakSearcher:
         profile = "explore" if self.case.confirm_min_requests == 0 else self.profile
         return profile, concurrency
 
+    @staticmethod
+    def _transient_failure(result):
+        # Never retry a failed prefill warmup, permanent HTTP errors or known overload.
+        failures = [s for s in result.scopes if s.get("state") == "REQUEST_ERROR"]
+        if not failures or any(s.get("phase") != "main" for s in failures):
+            return False
+        for scope in failures:
+            full = (scope.get("failure_counts") or scope.get("full_counts")) if scope.get("measurement_stage") == "stable" else None
+            failed = full.get("failed") if full else scope.get("failed_requests")
+            if type(failed) is not int or failed < 1 or not scope.get("artifact_dir"):
+                return False
+            files = list((Path(scope["artifact_dir"])/"experiment"/"performances").glob("*/*_details.jsonl"))
+            if len(files) != 1:
+                return False
+            count = 0
+            try:
+                with files[0].open(encoding="utf-8-sig") as handle:
+                    for line in handle:
+                        row = json.loads(line)
+                        if not isinstance(row, dict) or type(row.get("success")) is not bool:
+                            return False
+                        if row["success"]:
+                            continue
+                        info = str(row.get("error_info", "")).lower()
+                        if re.search(r"after (?:[2-9]|[1-9][0-9]+) retries|\b(?:4\d\d|503)\b|overload|out of memory|too many requests|rate limit", info):
+                            return False
+                        if not re.search(r"\b(?:502|504)\b|bad gateway|connection reset|connectionreseterror|server disconnected|timed out|timeout|broken pipe", info):
+                            return False
+                        count += 1
+            except (OSError, ValueError, TypeError):
+                return False
+            if count != failed:
+                return False
+        return True
+
     def evaluate(self, concurrency, fresh=False, allow_unstable=False):
         cap = self.config.auto_expand_max_concurrency
         if concurrency < self.case.floor_concurrency or (cap and concurrency > cap):
@@ -1099,7 +1208,8 @@ class PeakSearcher:
         key = self.observation_key(concurrency)
         if not fresh and key in self.cache:
             return self.cache[key][-1]
-        for attempt in range(self.case.invalid_retries + 1):
+        quick = self.case.confirm_runs == 0
+        for attempt in range(2 if quick else self.case.invalid_retries + 1):
             self.wait_before_evaluation()
             remaining = self.remaining
             if remaining <= 0:
@@ -1125,10 +1235,19 @@ class PeakSearcher:
             if result.state in {"PASS", "SLO_FAIL"}:
                 self.cache.setdefault(key, []).append(result)
             if result.state == "INVALID":
+                if quick:
+                    raise SearchStop("error", "invalid measurement: " + result.reason)
                 if attempt < self.case.invalid_retries:
                     continue
                 raise SearchStop("error", "invalid measurement after bounded retry: " + result.reason)
             if result.state == "REQUEST_ERROR":
+                if quick and attempt == 0 and self._transient_failure(result):
+                    self.logger.warning("临时请求失败，按原并发重测一轮，首轮记录保留",
+                                        extra=self.decision_fields("transient_request_retry", concurrency=concurrency,
+                                            failed_trial=result.trial_id, next_action="retry_once"))
+                    self.request_retries.append(result.trial_id)
+                    self.next_eval_at = max(self.next_eval_at, time.monotonic() + 1)
+                    continue
                 raise SearchStop("request_error", result.reason)
             if result.state == "ERROR":
                 if total_budget_timeout:
@@ -1269,7 +1388,7 @@ class PeakSearcher:
         limits = slo_metadata(self.case, None, self.config)["effective_limits"]
         pressure = []
         for column, limit in (
-            (self.config.ttft_column, limits["ttft_limit"] * 1000),
+            (self.config.ttft_column, ttft_limit_ms(limits["ttft_limit"])),
             (self.config.tpot_column, limits["tpot_limit"]),
         ):
             if limit <= 0:
@@ -1352,7 +1471,7 @@ class PeakSearcher:
                 failure, upper = result, result.concurrency - 1
             window_complete = (lower > upper or (success is not None and failure is not None
                                and failure.concurrency - success.concurrency <= self.case.precision))
-            action = ("当前区间结束，进入独立复测或下一窗口" if window_complete else
+            action = ("当前区间探测结束" if window_complete else
                       "搜索" + ("上" if result.passed else "下") + "半区间[" + str(lower) + "," + str(upper) + "]")
             self.logger.info("二分判定：并发%s=%s；%s；下一步%s", middle, result.state, self.measurement_text(result), action,
                              extra=self.decision_fields("window_result", message="区间测量完成；下一步" + action,
@@ -1386,11 +1505,11 @@ class PeakSearcher:
             self.logger.info("边界更新：并发%s=%s；%s；下一步区间[%s,%s]（精度%s）",
                              middle, result.state, self.measurement_text(result), left, right, self.case.precision,
                              extra=self.decision_fields("boundary_result",
-                                 message=("下一步确认边界" if right - left <= self.case.precision else "下一步继续二分边界")
+                                 message=("当前边界达到指定精度" if right - left <= self.case.precision else "下一步继续二分边界")
                                          + "[" + str(left) + "," + str(right) + "]",
                                  concurrency=middle,
                                  measurement_state=result.state, window=[left, right], known_pass=left, known_fail=right,
-                                 next_action="confirm_boundary" if right - left <= self.case.precision else "bisect_observed_boundary",
+                                 next_action=("finish_window" if self.case.confirm_runs == 0 else "confirm_boundary") if right - left <= self.case.precision else "bisect_observed_boundary",
                                  trial_id=result.trial_id, evaluation_file=result.evaluation_file))
         return best, fail_result
 
@@ -1646,6 +1765,10 @@ class PeakSearcher:
                 if lower_failure is not None:
                     failure = lower_failure
             if success is None:
+                if self.case.confirm_runs == 0:
+                    self.termination, self.reason = "no_pass", "no passing concurrency observed in search, no confirmation"
+                    self.observed_failure = failure
+                    return None, self.history
                 floor_result = self.confirm(self.case.floor_concurrency, "SLO_FAIL")
                 if not floor_result.passed:
                     self.termination, self.reason = "no_pass", "no passing point found; hard floor independently reconfirmed"
@@ -1655,6 +1778,13 @@ class PeakSearcher:
                 success, failure = self.find_upward_failure(success)
             if failure is not None:
                 success, failure = self.binary_between(success, failure)
+            if self.case.confirm_runs == 0:
+                self.estimate, self.observed_failure = success, failure
+                if failure is None:
+                    self.termination, self.reason = "capped", "observed configured hard cap passing once, higher loads untested"
+                else:
+                    self.termination, self.reason = "estimated", "observed passing and failing endpoints within precision, no confirmation"
+                return success, self.history
             return self.confirm_boundary(success, failure), self.history
         except SearchStop as stop:
             self.termination, self.reason = stop.termination, stop.reason
@@ -1666,12 +1796,24 @@ class PeakSearcher:
         observed = max((item for item in self.history if item.passed),
                        key=lambda item: item.concurrency, default=None)
         confirmed = self._best_confirmed()
+        selected = self.estimate or confirmed
+        strict = (slo_metadata(self.case, self.estimate, self.config)["strict_slo_passed"] if self.estimate else
+                  combine_strict_results([slo_metadata(self.case, item, self.config)["strict_slo_passed"]
+                                          for item in self.confirmation_trials.get(confirmed.concurrency, [])])
+                  if confirmed else None)
         scopes = [scope for item in self.history for scope in item.scopes]
         completed = []
         for scope in scopes:
             stage = scope.get("measurement_stage", "total")
             if stage == "total":
                 completed.append(scope)
+                continue
+            if scope.get("state") == "REQUEST_ERROR" and scope.get("failure_counts"):
+                counts = failed_stable_counts(scope)
+                if counts and counts == scope["failure_counts"]:
+                    completed.append(dict(success_requests=counts["success"], failed_requests=counts["failed"]))
+                else:
+                    completed.append({})
                 continue
             full = scope.get("full_counts")
             if (stage != "stable" or not isinstance(full, dict) or full.get("verified") is not True
@@ -1688,26 +1830,28 @@ class PeakSearcher:
             values = [counts.get(key) for counts in completed]
             return sum(values) if values and all(type(value) is int and value >= 0 for value in values) else None
         return dict(
-            algorithm="sla-guided-bisection-fresh-confirmation-v3",
+            algorithm=("sla-guided-bisection-single-pass" if self.case.confirm_runs == 0 else
+                       "sla-guided-bisection-fresh-confirmation-v3"),
+            request_retries=self.request_retries,
+            highest_estimated=self.estimate.concurrency if self.estimate else None,
+            observed_failure=self.observed_failure.concurrency if self.observed_failure else None,
             termination=self.termination, reason=self.reason,
             profile=self.profile, trial_count=len(self.history),
             elapsed_seconds=time.monotonic() - self.started,
             highest_observed=observed.concurrency if observed else None,
             highest_confirmed=confirmed.concurrency if confirmed else None,
             failed_boundary=min(self.confirmed_fail) if self.confirmed_fail else None,
-            selected_trial_id=confirmed.trial_id if confirmed else "",
-            selected_scope_id=confirmed.selected_scope_id if confirmed else "",
-            evaluation_file=confirmed.evaluation_file if confirmed else "",
+            selected_trial_id=selected.trial_id if selected else "",
+            selected_scope_id=selected.selected_scope_id if selected else "",
+            evaluation_file=selected.evaluation_file if selected else "",
             request_rate=self.case.request_rate,
             mode="rps_limited_cc_search" if float(self.case.request_rate) > 0 else "concurrency_search",
             constraints_enabled=self.case.ttft_limit > 0 or self.case.tpot_limit > 0,
             initial_range=[self.case.min_concurrency, self.case.max_concurrency],
             hard_cap=self.config.auto_expand_max_concurrency,
-            slo_tolerance=self.case.slo_tolerance,
+            **self.case.tolerances(),
             effective_limits=slo_metadata(self.case, confirmed, self.config)["effective_limits"],
-            strict_slo_passed=(combine_strict_results([slo_metadata(self.case, item, self.config)["strict_slo_passed"]
-                                  for item in self.confirmation_trials.get(confirmed.concurrency, [])])
-                               if confirmed is not None else None),
+            strict_slo_passed=strict,
             confirmation_candidate=self.confirmation_candidate,
             confirmation_attempts=self.confirmation_attempts,
             unstable_points=sorted(self.unstable_points),
@@ -1719,7 +1863,7 @@ class PeakSearcher:
             count_basis=("All completed native prefix and main logical requests; stable scopes use verified full_counts, "
                          "total scopes use completed counters; additional directed prefill warmup requests are counted separately."),
             attempts=None,
-            settings=dict({name: getattr(self.case, name) for name in PEAK_SETTINGS}, slo_tolerance=self.case.slo_tolerance),
+            settings=dict({name: getattr(self.case, name) for name in PEAK_SETTINGS}, **self.case.tolerances()),
         )
 
 
@@ -1899,7 +2043,7 @@ def main() -> int:
         search_summary = dict(case_name=case.name, **searcher.summary())
         summaries.append(search_summary)
         status = {
-            "boundary_confirmed": "peak_confirmed", "capped": "peak_capped",
+            "estimated": "peak_estimated", "boundary_confirmed": "peak_confirmed", "capped": "peak_capped",
             "budget_limit": "peak_budget", "no_pass": "peak_no_pass",
             "unstable": "peak_unstable", "request_error": "peak_request_error",
             "error": "peak_error", "cancelled": "peak_cancelled",
@@ -1915,7 +2059,7 @@ def main() -> int:
         # on_evaluation already persisted every probe; retain compatibility for unusual cached paths.
         if not any(item.get("case_name") == case.name for item in all_rows):
             all_rows.extend(trace_row(case, item, config) for item in history)
-        if searcher.termination not in {"boundary_confirmed", "capped"}:
+        if searcher.termination not in {"boundary_confirmed", "capped", "estimated"}:
             all_passed = False
 
     write_csv_report(session_dir / "peak_search_report.csv", best_rows)

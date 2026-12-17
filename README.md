@@ -1,6 +1,6 @@
 # AISBench 自动化压测工具
 
-[v2026.12.15](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.15) · 发布分支 `release/v2026.12.15`
+[v2026.12.17](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.17) · 发布分支 `release/v2026.12.17`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
@@ -8,11 +8,13 @@
 
 原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
 
-本版基于 v2026.12.12。自动生成的普通 `normal` 摸高在探索、确认和重试时逐轮生成数据，并为每次主测配置独立的 `cache_salt`，用于 vLLM 的跨轮缓存隔离。要验收零缓存命中，可启用 `strict_cold_cache=true` 并核对 Prefill 缓存计数。
+本版基于 v2026.12.15。摸高可分别设置 TTFT 和 TPOT 的相对容差，还可选择快速模式减少边界复测。默认仍按原阈值判断，每端独立确认 2 次。
+
+自动生成的普通 `normal` 摸高在探索、确认和重试时逐轮生成数据，并为每次主测配置独立的 `cache_salt`，用于 vLLM 的跨轮缓存隔离。要验收零缓存命中，可启用 `strict_cold_cache=true` 并核对 Prefill 缓存计数。
 
 摸高的 `PEAK_SLA_METRIC` 支持 `avg`、`p50`、`p75`、`p90`、`p99`，默认使用均值。合并 CSV 在原 29 列之后追加对应主测窗口的 Min、Max、Median（P50）、P75、P90、P99。TTFT 和 TPOT 的 P90 沿用原列，标准性能表共 75 列。每任务的 `all_results.csv` 保留 23 列。
 
-上一版的稳态统计、定向预热、缓存指标和失败结果索引修复随本版保留：
+本版继续支持稳态统计、定向预热、缓存指标和失败结果索引。
 
 - 通过配置选择全程或稳态统计，分别核对全量请求和稳态样本；没有有效稳态时明确报错。
 - 缓存计数按目标模型和 rank 隔离，queries 与 hits 使用同一次响应，避免跨模型串值及采样不一致。
@@ -22,7 +24,7 @@
 ## 获取版本
 
 ```bash
-git clone --branch v2026.12.15 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+git clone --branch v2026.12.17 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
 cd aisbench_auto_tools_prefix
 ```
 
@@ -147,9 +149,26 @@ outputs/default/<批次号>/
 
 固定测试的 `passed` 表示执行及适用的数据完整性检查通过，不代表满足摸高 SLO。摸高在给定的初始 `min..max` 内先测整数中点并二分，不预先倍增，也不假定上界已经失败。`PEAK_HARD_CAP=0` 时，实测初始上界通过后进入新窗口 `(max, 2×max]`，仍先测中点；例如 200 通过后先测 300，不直接跳到 400。`PEAK_HARD_CAP=1` 则在配置上界封顶；`min` 是可向 `floor` 下探的软下界。详见 [摸高算法](automation/README.md#摸高算法与终态)。
 
-SLO 容差默认关闭（`PEAK_SLO_TOLERANCE=0.0`），需要时由用户显式配置；场景 `peak_slo_tolerance` 优先。它是相对**配置阈值**的比例，不以某次好结果为基准。例如 `0.05` 表示 5%，TTFT 15 秒的有效上限为 15.75 秒，TPOT 60 毫秒的有效上限为 63 毫秒。原始值、基础阈值和容差上限保留在元数据与搜索轨迹中，区分严格通过、容差通过和超限；23 列指标 CSV 不增加列。请求失败、缺数据和基础设施错误不能用容差放行。
+### 并发摸高与分项容差
 
-`peak_confirmed` 表示通过/失败边界经过新复测确认并达到配置精度，`peak_capped` 表示硬上限已确认通过。临界候选复测出现 SLO 不通过时，会继续寻找更低的稳定点；例如 35 波动而 34 的独立复测全部通过，可保留 34 的真实结果，但若更高边界仍波动，终态仍为 `peak_unstable`，不能把 34 写成已确认的最高并发。预算、请求失败和执行错误仍分别记录。23 列指标的单位、空值及选中轮次规则见 [结果说明](automation/README.md#结果与数值口径)。
+按 TTFT 与 TPOT 分别设置相对容差。两项默认均为 0，使用同一统计口径和窗口。以下示例给 TTFT 2% 容差，TPOT 保持严格判定。
+
+```bash
+export PEAK_TTFT_TOLERANCE=0.02
+export PEAK_TPOT_TOLERANCE=0
+```
+
+场景 JSON 可写 `"peak_ttft_tolerance": 0.02` 和 `"peak_tpot_tolerance": 0`。每项依次查找场景分项、场景共用 `peak_slo_tolerance`、全局分项、全局共用 `PEAK_SLO_TOLERANCE`，全部省略时为 0。显式 0 覆盖上层容差。比例须为 0 到 1 的有限数值。TTFT 的配置单位为秒，TPOT 为毫秒。基础门槛 13 秒和 30 毫秒在此例中的有效上限为 13.26 秒和 30 毫秒，两项等于上限都可通过。任一启用项超出自己的上限都判为超限。
+
+独立矩阵命令行支持 `--ttft-tolerance` 和 `--tpot-tolerance`。共用 `--slo-tolerance` 指定两项的命令行默认值，同一命令行内分项优先。Python 配置和 `--cases-json` 可写 `ttft_tolerance` 与 `tpot_tolerance`。轨迹与报告里的 `slo_tolerance` 保留共用回退值，实际比例查看 `ttft_tolerance`、`tpot_tolerance`，实际门槛查看 `effective_limits`。`strict_slo_passed` 始终按两项原始阈值计算。容差只作用于延迟判定，原始测量和 `merged_metrics.csv` 的 75 列保持不变。
+
+### 快速摸高与默认确认
+
+设 `export PEAK_CONFIRM_RUNS=0` 或在场景中设 `"peak_confirm_runs": 0` 即可启用快速模式。该模式没有额外的边界复测，延迟超限会收紧搜索区间。主测发生可识别的临时请求故障时，在预算内按相同并发最多重测一轮，保留失败记录。自动生成数据时，每轮都应用 `PEAK_CONFIRM_MIN_REQUESTS` 的请求下限，默认 100。
+
+快速模式达到配置精度后返回 `peak_estimated`。两种模式在配置的硬上限通过时均返回 `peak_capped`，此时更高并发的表现仍未知。查阅 `highest_estimated`、`highest_confirmed` 和实际轮次可区分估计值与独立确认结果。
+
+默认模式的 `peak_confirmed` 表示通过和超限两端都完成独立确认，边界达到配置精度。临界候选复测出现 SLO 不通过时，会继续寻找更低的稳定点；例如 35 波动而 34 的独立复测全部通过，可保留 34 的真实结果，但若更高边界仍波动，终态仍为 `peak_unstable`，不能把 34 写成已确认的最高并发。预算、请求失败和执行错误仍分别记录。23 列指标的单位、空值及选中轮次规则见 [结果说明](automation/README.md#结果与数值口径)。
 
 ## 排查与维护
 
@@ -178,6 +197,10 @@ bash run_benchmark.sh --console summary ./service.env
 更换镜像、上游或模型后，应重新检查请求参数、运行流程，并将 CSV 与对应原始结果核对。运行模块保留结果核对入口，使用方法见 [验证与发布](automation/README.md#验证与发布)。
 
 ## 验证范围
+
+v2026.12.17 通过 92 项本地回归。开发期间在专用服务运行 19 个任务，覆盖全量与稳态、均值及四种分位、独立容差、复测、缓存与故障处理。输入目标为 256 或 512 token，输出目标为 16 token，实测配置并发最高为 4。主测共 492 条请求，其中两条失败由测试代理主动注入。汇总表 46 行、75 列，25 个有效测量窗口的时间戳复算与原生结果一致。
+
+最终代码修复 TTFT 等于毫秒上限时的浮点误判。修复后新跑的 2 个任务计入上述 19 个任务，另对全部 23 个有效摸高窗口按 5 种统计口径回放。以上为功能验证，未测服务容量上限和长时稳定性。
 
 v2026.12.15 完成了逐轮生成、请求隔离、严格冷缓存、历史 SLA 和中断汇总的本地回归。模拟的 100 并发摸高包含一次探索和两次确认，每轮 400 条输入。另用锁定原生脚本与客户端替身核对数据生成、请求配置和原生结果解析。真实服务的缓存命中率和延迟仍需实测。
 

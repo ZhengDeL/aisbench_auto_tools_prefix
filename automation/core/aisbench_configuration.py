@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -45,6 +46,7 @@ ENV_DEFAULTS = {
     'DATA_NUM_MULTIPLIER': '4', 'PEAK_MIN_CONCURRENCY': '1',
     'PEAK_MAX_MULTIPLIER': '20', 'PEAK_DATA_MULTIPLIER': '4',
     'PEAK_WAIT_SECONDS': '10', 'PEAK_TTFT_LIMIT': '5', 'PEAK_TPOT_LIMIT': '50',
+    'PEAK_TTFT_TOLERANCE': '', 'PEAK_TPOT_TOLERANCE': '',
     'PEAK_HARD_CAP': '0', 'PEAK_SLO_TOLERANCE': '0.0', 'PEAK_SLA_METRIC': 'avg',
     **{name: entry[0] for name, entry in PEAK_NEW_DEFAULTS.items()},
 }
@@ -61,6 +63,7 @@ VALUE_OPTIONS = {
 SCENE_KEYS = {'name', 'input_len', 'output_len', 'concurrency', 'request_rate',
               'ttft_limit', 'tpot_limit', 'peak_min_cc', 'peak_max_cc',
               'peak_data_multiplier', 'peak_wait', 'peak_slo_tolerance',
+              'peak_ttft_tolerance', 'peak_tpot_tolerance',
               *(entry[1] for entry in PEAK_NEW_DEFAULTS.values())}
 
 
@@ -83,6 +86,21 @@ def number(value: Any, name: str, minimum: float | None = None) -> float:
     if not math.isfinite(result) or (minimum is not None and result < minimum):
         raise ValueError(f'{name} 超出有效数值范围')
     return result
+
+
+def tolerance_setting(value: Any, name: str = 'slo_tolerance') -> float:
+    result = number(value, name)
+    if not 0 <= result <= 1:
+        raise ValueError(f'{name} must be between 0 and 1')
+    return result
+
+
+def effective_limit(limit: float, tolerance: float) -> float:
+    """Apply a relative tolerance once. Keep decimal boundaries inclusive."""
+    if limit <= 0:
+        return limit
+    value = Decimal(str(limit)) * (1 + Decimal(str(tolerance)))
+    return number(value, 'effective_limit')
 
 
 def prefill_warmup_url(value: str) -> str:
@@ -117,18 +135,17 @@ def effective_environment(environment: dict[str, str], release_root: Path) -> di
         integer(values[key], key, minimum)
     for key in ('PEAK_TTFT_LIMIT', 'PEAK_TPOT_LIMIT'):
         number(values[key], key)
-    if not 0 <= number(values['PEAK_SLO_TOLERANCE'], 'PEAK_SLO_TOLERANCE') <= 1:
-        raise ValueError('PEAK_SLO_TOLERANCE 必须为0..1之间的有限比例，例如0.05表示5%')
-    for key in ('PEAK_TTFT_LIMIT', 'PEAK_TPOT_LIMIT'):
-        limit = number(values[key], key)
-        if limit > 0:
-            number(limit * (1 + float(values['PEAK_SLO_TOLERANCE'])), key + '有效上限')
+    shared = tolerance_setting(values['PEAK_SLO_TOLERANCE'], 'PEAK_SLO_TOLERANCE')
+    for metric in ('TTFT', 'TPOT'):
+        key = 'PEAK_' + metric + '_TOLERANCE'
+        tolerance = shared if values[key] == '' else tolerance_setting(values[key], key)
+        effective_limit(number(values['PEAK_' + metric + '_LIMIT'], metric), tolerance)
     for key in PEAK_NEW_NAMES:
         if key.endswith('TIMEOUT'):
             if number(values[key], key, 0) <= 0:
                 raise ValueError(f'{key} 必须 > 0 秒')
         else:
-            integer(values[key], key, 0 if key in {'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
+            integer(values[key], key, 0 if key in {'PEAK_CONFIRM_RUNS', 'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
     if values['PEAK_HARD_CAP'] not in {'0', '1'}:
         raise ValueError('PEAK_HARD_CAP 必须为0或1')
     if values['PEAK_SLA_METRIC'] not in PEAK_SLA_COLUMNS:
@@ -282,20 +299,25 @@ def build_plan(environment: dict[str, str], config_path: Path) -> dict[str, Any]
                     wait=integer(scene.get('peak_wait', env['PEAK_WAIT_SECONDS']), 'peak_wait', 0),
                     ttft=number(scene.get('ttft_limit', env['PEAK_TTFT_LIMIT']), 'ttft_limit'),
                     tpot=number(scene.get('tpot_limit', env['PEAK_TPOT_LIMIT']), 'tpot_limit'),
-                    slo_tolerance=number(scene.get('peak_slo_tolerance', env['PEAK_SLO_TOLERANCE']), 'peak_slo_tolerance'),
+                    slo_tolerance=tolerance_setting(scene.get('peak_slo_tolerance', env['PEAK_SLO_TOLERANCE']),
+                                                    'peak_slo_tolerance'),
                     extra_args=cli_arguments(extra), repeat_rate=str(extra.get('repeat_rate', '0')))
-        if not 0 <= peak['slo_tolerance'] <= 1:
-            raise ValueError('peak_slo_tolerance 必须为0..1之间的有限比例，例如0.05表示5%')
-        for key in ('ttft', 'tpot'):
-            if peak[key] > 0:
-                number(peak[key] * (1 + peak['slo_tolerance']), key + '有效上限')
+        for metric in ('ttft', 'tpot'):
+            field = metric + '_tolerance'
+            key = 'peak_' + field
+            # Scene values beat environment values. Never treat an explicit zero as missing.
+            inherited = env.get(key.upper(), '')
+            fallback = (peak['slo_tolerance'] if 'peak_slo_tolerance' in scene or inherited == ''
+                        else inherited)
+            peak[field] = tolerance_setting(scene.get(key, fallback), key)
+            effective_limit(peak[metric], peak[field])
         for key, (_, scene_key, option) in PEAK_NEW_DEFAULTS.items():
             value = scene.get(scene_key, env[key])
             if key.endswith('TIMEOUT'):
                 if number(value, scene_key, 0) <= 0:
                     raise ValueError(f'{scene_key}必须>0秒')
             else:
-                integer(value, scene_key, 0 if key in {'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
+                integer(value, scene_key, 0 if key in {'PEAK_CONFIRM_RUNS', 'PEAK_CONFIRM_MIN_REQUESTS', 'PEAK_INVALID_RETRIES'} else 1)
             peak[scene_key] = value
         if int(peak['peak_floor_cc']) > minimum:
             raise ValueError('peak_floor_cc不能超过初始peak_min_cc')

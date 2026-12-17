@@ -43,10 +43,10 @@ NATIVE_DISTRIBUTION_UNITS = {
 }
 NATIVE_DISTRIBUTION_STATISTICS = ("Min", "Max", "Median", "P75", "P90", "P99")
 SUMMARY_COLUMNS = ["scenario", *CANONICAL_COLUMNS, "repeat_rate", "status"]
-PEAK_FINAL_STATES = {"peak", "peak_confirmed", "peak_capped", "peak_budget", "peak_unstable",
+PEAK_FINAL_STATES = {"peak", "peak_estimated", "peak_confirmed", "peak_capped", "peak_budget", "peak_unstable",
                      "peak_error", "peak_request_error", "peak_no_pass", "peak_cancelled"}
 ROW_STATES = {"passed", "failed", "no_result", "peak_round", *PEAK_FINAL_STATES}
-SUCCESS_STATES = {"passed", "peak", "peak_confirmed", "peak_capped"}
+SUCCESS_STATES = {"passed", "peak", "peak_estimated", "peak_confirmed", "peak_capped"}
 PERFORMANCE_COLUMNS = ("cc", *TOKEN_LATENCY_COLUMNS, "E2E_time", "output_throughput",
                        "single_output_throughput", "E2E_throughput", "single_E2E_throughput",
                        "qps", "qpm", "input_token_throughput", "prefill_token_throughput")

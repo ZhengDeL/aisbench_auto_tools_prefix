@@ -96,7 +96,8 @@ def save_effective_config(task_path: Path, metadata: dict[str, Any],
              'DATA_NUM_MULTIPLIER', 'NPU_NUM', 'PEAK_HARD_CAP', 'FAILED_REQ_LIMIT',
              'PERF_SUMMARIZER', 'PREFILL_RANK_WARMUP_URL',
              'MAX_CONTEXT_LEN', 'PEAK_MIN_CONCURRENCY', 'PEAK_MAX_MULTIPLIER',
-             'PEAK_DATA_MULTIPLIER', 'PEAK_WAIT_SECONDS', 'PEAK_TTFT_LIMIT', 'PEAK_TPOT_LIMIT')
+             'PEAK_DATA_MULTIPLIER', 'PEAK_WAIT_SECONDS', 'PEAK_TTFT_LIMIT', 'PEAK_TPOT_LIMIT',
+             'PEAK_SLO_TOLERANCE', 'PEAK_TTFT_TOLERANCE', 'PEAK_TPOT_TOLERANCE')
     payload = {key: environment[key] for key in names if key in environment}
     # Shell preflight reports real defaults and expanded scenes, not guesses.
     effective = metadata.get('effective_config', {})
