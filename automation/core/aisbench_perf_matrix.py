@@ -827,6 +827,12 @@ def build_run_command(config: RunnerConfig, case: SearchCase, concurrency: int, 
     return command
 
 
+def generated_variable_length(arguments):
+    """The native variable-length sampler is driven by the same seed as the content."""
+    return any(option(arguments, name) is not None
+               for name in ("--length_mean", "--length_std", "--length_min", "--length_max"))
+
+
 def confirmation_request_counts(scope, row):
     """Count completed requests separately from the selected SLO sample."""
     if scope.get("measurement_stage", "total") == "stable":
@@ -881,8 +887,11 @@ def run_single_evaluation(
     logger.info("开始执行 case=%s cc=%s requests/scope=%s profile=%s", case.name, concurrency, num_prompts, profile)
     execution_timeout = case.trial_timeout if timeout is None else timeout
     seed_info = None
-    if case.confirm_runs == 0 and generated_zero_prefix(command[2:]):
-        # A fresh value for the original generator avoids correlated rows across attempts.
+    if generated_zero_prefix(command[2:]) and (case.confirm_runs == 0 or not generated_variable_length(command[2:])):
+        # Exploration, confirmation and retry each get their own seed, so a
+        # retest never regenerates the dataset an earlier round already sent.
+        # A variable-length confirmation keeps one seed: it also drives the
+        # length sampling, which must not change between a probe and its retest.
         seed = uuid.uuid4().int & 0x7fffffff
         seed_info = dict(configured=option(command[2:], "--seed", "1"), effective=seed)
         command = command[:2] + dedupe_aisbench_cli_args(command[2:] + ["--seed", str(seed)])

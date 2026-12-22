@@ -23,13 +23,21 @@ import subprocess
 from config import DATASET_PATH, WORK_PATH
 
 args = argparse.ArgumentParser()
-for name in ('input_len', 'output_len', 'data_num', 'concurrency', 'request_rate', 'repeat', 'dataset', 'dataset_type'):
+for name in ('input_len', 'output_len', 'data_num', 'concurrency', 'request_rate', 'repeat', 'dataset', 'dataset_type',
+             'seed', 'repeat_rate', 'length_mean', 'length_std'):
     args.add_argument('--' + name)
 args = args.parse_args()
 profile = Path(DATASET_PATH)
 path = profile / 'normal.jsonl'
 if args.dataset and args.dataset != 'none':
     path = Path(args.dataset)
+elif args.dataset_type == 'prefix_cache':
+    # The native zero-prefix rows are a pure function of seed and row count.
+    path = profile / 'zero-prefix.jsonl'
+    count = int(args.data_num)
+    rows = [dict(question='seed%d-n%d-row%06d-' % (int(args.seed or 1), count, index) + 'x' * int(args.input_len),
+                 answer='none') for index in range(count)]
+    path.write_text(''.join(json.dumps(row) + chr(10) for row in rows), encoding='utf-8')
 elif not path.exists():
     count = int(args.data_num)
     rows = [dict(question='x' * int(args.input_len), answer='none') for _ in range(count)]
@@ -108,6 +116,21 @@ class PeakDatasetIsolationTests(unittest.TestCase):
             echo=False, isolate_generated_normal=isolate,
         )
 
+    def questions(self, scope):
+        return [json.loads(line)["question"] for line in self.observed(scope)["contents"].splitlines()]
+
+    def search(self, name, **overrides):
+        case = matrix.build_case(dict(
+            name=name, input_len=256, output_len=16, min_concurrency=100,
+            max_concurrency=100, request_multiplier=4, confirm_min_requests=100, wait_seconds=0,
+            **overrides), {}, 1)
+        config = matrix.RunnerConfig(sys.executable, "", "", "TTFT avg", "TPOT avg",
+                                     100, {}, [], "", [case])
+        searcher = matrix.PeakSearcher(case, config, self.root, logging.getLogger(__name__))
+        with patch.object(matrix, "BASE_DIR", self.native), patch.object(matrix, "AISBENCH_TEST_SCRIPT", self.script):
+            best, rounds = searcher.search()
+        return searcher, rounds
+
     def test_exploration_and_two_confirmations_use_private_files_and_distinct_salts(self):
         self.assertEqual(self.execute("fixed")["state"], "PASS")
         case = matrix.build_case(dict(
@@ -141,6 +164,48 @@ class PeakDatasetIsolationTests(unittest.TestCase):
             salts.update(observed["salts"])
         self.assertEqual(len(paths), 3)
         self.assertEqual(len(salts), 3)
+
+    def test_zero_prefix_confirmation_rounds_use_fresh_seeds_and_private_datasets(self):
+        searcher, rounds = self.search("zero_prefix", dataset_type="prefix_cache", repeat_rate="0")
+        self.assertEqual(searcher.termination, "capped")
+        self.assertEqual([row.profile for row in rounds], ["explore", "confirm", "confirm"])
+        self.assertEqual({row.num_prompts for row in rounds}, {400})
+        seeds, salts, seen = set(), set(), set()
+        for row in rounds:
+            report = self.report(Path(row.run_dir).name)
+            scope = report["main_scopes"][0]
+            self.assertEqual(report["state"], "PASS")
+            self.assertIn("generated_zero_prefix_seed", report)
+            seed_info = report["generated_zero_prefix_seed"]
+            self.assertEqual(row.command[row.command.index("--seed") + 1], str(seed_info["effective"]))
+            seeds.add(seed_info["effective"])
+            observed = self.observed(scope)
+            self.assertEqual(Path(observed["path"]).parent, Path(row.run_dir) / "generated_dataset")
+            self.assertEqual(observed["salts"], [scope["peak_cache_isolation"]["cache_salt"]])
+            salts.update(observed["salts"])
+            questions = self.questions(scope)
+            self.assertEqual(len(questions), 400)
+            self.assertEqual(set(questions) & seen, set())
+            seen.update(questions)
+        self.assertEqual(len(seeds), 3)
+        self.assertEqual(len(salts), 3)
+
+    def test_variable_length_zero_prefix_confirmation_keeps_its_seed(self):
+        _, rounds = self.search("zero_prefix_variable", dataset_type="prefix_cache", repeat_rate="0",
+                                forward_args=["--length_mean", "256", "--length_std", "0"])
+        self.assertEqual([row.profile for row in rounds], ["explore", "confirm", "confirm"])
+        contents = []
+        for row in rounds:
+            report = self.report(Path(row.run_dir).name)
+            scope = report["main_scopes"][0]
+            self.assertEqual(report["state"], "PASS")
+            self.assertNotIn("generated_zero_prefix_seed", report)
+            self.assertNotIn("--seed", row.command)
+            self.assertEqual(report["dataset_profile"]["native_cache_reuse"], "unchanged_within_profile")
+            self.assertNotIn("peak_cache_isolation", scope)
+            contents.append(self.observed(scope)["contents"])
+        self.assertEqual(contents[0], contents[1])
+        self.assertEqual(contents[1], contents[2])
 
     def test_repeated_scopes_in_a_trial_also_get_different_salts(self):
         result = self.execute("repeat", "--repeat", "2", isolate=True)
