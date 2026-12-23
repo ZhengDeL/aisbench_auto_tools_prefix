@@ -1,6 +1,6 @@
 # AISBench 自动化使用与维护
 
-本说明对应 v2026.12.17。日常启动入口和默认配置分别是根目录的 `run_benchmark.sh` 和 `config.env`。本版验证范围见[根目录 README](../README.md#验证范围)。
+本说明对应 v2026.12.24。日常启动入口和默认配置分别是根目录的 `run_benchmark.sh` 和 `config.env`。本版验证范围见[根目录 README](../README.md#验证范围)。
 
 ## 目录与修改位置
 
@@ -200,7 +200,23 @@ curl -sS -f -X POST http://192.168.1.10:8367/reset_prefix_cache
 
 ID 未知、身份不符、原容器仍运行、Docker 不可达或记录损坏时均保留隔离；不会按当前同名容器猜测原 ID，也不自动停止身份未知的负载。已进入清理失败的隔离记录还须按原固定 ID 的停止/不存在证据解除。已知镜像不存在、当前新容器名被他人占用等启动错误会在提交活动记录前检查；该名称检查不能用来清除旧活动记录。
 
-恢复检查**不会补跑或自动完成旧批次**。旧批次的 `batch_state.json` 更新为 `interrupted`、`reason_code=MANAGER_LOST`、`exit_code=null`，保留原 `finished_at`，并追加恢复观察时间和原因；旧 CSV、原始日志及 `.generations` 不可变快照不被改写。因此旧 `batch_results.json` 或不可变代仍可能显示强杀前的 `running`，这是旧快照，不能当作当前进程仍运行或已成功的证明。先读 `batch_state.json` 和 `recovery_observations`，再核对记录中的运行报告及原完整 ID；不要删锁/活动记录、改名或换目录绕过隔离。
+检查失联管理器时，原有的隔离机制会将中断批次的 `batch_state.json` 标为 `interrupted`、`reason_code=MANAGER_LOST`、`exit_code=null`，保留原 `finished_at`，追加恢复观察时间和原因。请结合 `recovery_observations`、任务运行报告和原完整容器 ID 判断负载是否结束。不要删锁、改名或换目录绕过隔离。
+
+## 恢复批次汇总
+
+Linux 入口忽略终端挂断信号 `SIGHUP`，保留 Ctrl+C 和 SIGTERM 的取消逻辑。终端失联后请看磁盘日志。若系统直接清理整个会话的所有进程，工具无法使已退出的工作进程继续执行。
+
+管理器启动工作进程前，在 `batch_state.json` 的 `recovery_tasks` 固定任务身份和运行编号。管理器存活时仍由它发布一致快照。工作进程检测到管理器退出后，在后台汇总已提交的任务结果，结束前再核对一次。并行任务共用批次内的文件锁，按计划顺序重建，原子替换顶层 `merged_metrics.csv`。下次启动检查到冲突的旧活动记录，并确认工作进程已结束或原容器已停止时，也会尝试补齐汇总。恢复失败会提示手工操作，原资源隔离条件保持不变。
+
+手工操作时，使用新版入口和原机器上的批次目录。对 `v2026.12.17`，任务身份取自旧 `batch_results.json` 中最后提交的快照。自定义输出目录也需保留。
+
+```bash
+bash run_benchmark.sh --rebuild-metrics "/path/to/outputs/default/批次号"
+```
+
+工具按每个运行编号读取 `scenario_results/<运行编号>/all_results.csv` 和 `result_scopes.json`，核对原始测量来源。若 CSV 刚更新而索引尚未提交，只读旧索引摘要匹配的完整行。在途请求和未生成的摸高终态不会补入。原管理器仍在运行、来源校验失败、已有行将丢失或变化时，拒绝覆盖。工作进程自动恢复遇到错误时会尝试在运行结果目录写入 `metrics_recovery_error.json`，可在排除问题后重试。
+
+恢复后查看批次根目录的 `merged_metrics.csv` 和 `metrics_recovery.json`，按 `csv_sha256` 核对文件、按 `rows_by_run` 核对各任务行数。恢复不会补跑任务、回填缺失日志或宣布成功。任务原始 CSV、日志、`.generations`、`batch_results.json` 和索引仍保留原样，快照可能显示之前的 `running`。需要同代文件时继续使用原快照，不能将恢复后的 CSV 与旧快照混作同一次提交。
 
 ## 摸高算法与终态
 
@@ -443,7 +459,7 @@ python3 -B automation/core/aisbench_result_validation.py \
 - 配置加载失败、启动异常、容器丢失/替换、日志及磁盘错误、终端断开、取消和停止失败均有明确状态及证据，不碰其他服务。
 - 发布内容、原生文件字节和模式、公开隐私检查、本地回归结果及实机证据对应同一版本；未覆盖项明确列出。
 
-版本以 `v2026.12.17` 注释标签对应的源码为准，发布分支为 `release/v2026.12.17`。
+版本以 `v2026.12.24` 注释标签对应的源码为准，发布分支为 `release/v2026.12.24`。
 
 ## 更新原生仓
 

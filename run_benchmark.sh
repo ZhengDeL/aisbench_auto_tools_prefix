@@ -9,6 +9,8 @@
 # 本入口不 source 配置，避免重复加载或多任务之间相互覆盖。
 # 子进程通过 exec 接管当前进程，保留退出码与信号传递行为。
 set -uo pipefail
+# Keep the supervisor alive across terminal hangups, including Python startup.
+trap '' HUP
 
 
 print_usage() {
@@ -19,6 +21,7 @@ print_usage() {
   bash run_benchmark.sh ./a.env ./b.env         # 并行运行多份配置，文件名自定
   bash run_benchmark.sh --console summary      # 只显示业务摘要，原生详情独立保存
   bash run_benchmark.sh --console full ./a.env  # 显式显示完整详情（默认）
+  bash run_benchmark.sh --rebuild-metrics <批次目录>  # 仅从已落盘的测量重建汇总
   bash run_benchmark.sh --help                  # 查看本说明
 
 无需单独 source。每份配置对应一个专用压测容器和独立输出目录；

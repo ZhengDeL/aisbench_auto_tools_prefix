@@ -1,6 +1,6 @@
 # AISBench 自动化压测工具
 
-[v2026.12.17](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.17) · 发布分支 `release/v2026.12.17`
+[v2026.12.24](https://github.com/ZhengDeL/aisbench_auto_tools_prefix/releases/tag/v2026.12.24) · 发布分支 `release/v2026.12.24`
 
 基于 AISBench，对已部署的模型服务执行固定并发测试和并发摸高，支持前缀缓存、GSM8K 精度测试，以及多个独立服务并行测试。每份配置独立执行，分别保存结果、日志和原始数据。
 
@@ -8,7 +8,9 @@
 
 原生代码固定在[原仓 `main` 的提交 c8af996](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/commit/c8af996bdbcd2e665675c8e3e282671fdb7c95bf)，其中已包含日志重复解析修复及新的数据集选项。原生子树与该提交完整一致，来源及后续同步方法见 [更新原生仓](automation/README.md#更新原生仓)。
 
-本版基于 v2026.12.15。摸高可分别设置 TTFT 和 TPOT 的相对容差，还可选择快速模式减少边界复测。默认仍按原阈值判断，每端独立确认 2 次。
+本版从 `release/v2026.12.17` 分支的 `9623946` 构建，保留零前缀摸高复测的数据隔离修复。管理进程异常退出后，存活的工作进程继续更新批次汇总。旧批次也可[手动重建汇总](#恢复批次汇总)。
+
+摸高可分别设置 TTFT 和 TPOT 的相对容差，还可选择快速模式减少边界复测。默认仍按原阈值判断，每端独立确认 2 次。
 
 自动生成的普通 `normal` 摸高在探索、确认和重试时逐轮生成数据，并为每次主测配置独立的 `cache_salt`，用于 vLLM 的跨轮缓存隔离。要验收零缓存命中，可启用 `strict_cold_cache=true` 并核对 Prefill 缓存计数。
 
@@ -24,7 +26,7 @@
 ## 获取版本
 
 ```bash
-git clone --branch v2026.12.17 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
+git clone --branch v2026.12.24 https://github.com/ZhengDeL/aisbench_auto_tools_prefix.git
 cd aisbench_auto_tools_prefix
 ```
 
@@ -192,11 +194,25 @@ bash run_benchmark.sh --console summary ./service.env
 
 管理器被强杀后，容器中的请求可能仍在执行。不要删锁、改容器名或换输出路径绕过隔离，应按 [恢复规则](automation/README.md#服务隔离容器与取消) 核对原任务和完整容器 ID。日志、配置和原始结果可能含真实地址、请求内容或凭据，分享前需单独审查。
 
-日常调整服务和测试场景只需修改配置。新增功能时修改 `automation/core/` 中对应模块；原生目录只随选定源提交同步更新，方法见 [更新原生仓](automation/README.md#更新原生仓)。本项目自动化模块的开发回归测试、发布检查工具和 CI 配置保留在维护者本地；原生子树保留所选提交自带的全部文件。
+日常调整服务和测试场景只需修改配置。新增功能时修改 `automation/core/` 中对应模块。原生目录只随选定源提交同步更新，方法见 [更新原生仓](automation/README.md#更新原生仓)。复测隔离和汇总恢复用例在 `automation/tests/`。历史数据回放、发布检查工具和 CI 配置保留在维护者本地。
 
 更换镜像、上游或模型后，应重新检查请求参数、运行流程，并将 CSV 与对应原始结果核对。运行模块保留结果核对入口，使用方法见 [验证与发布](automation/README.md#验证与发布)。
 
+## 恢复批次汇总
+
+新批次默认忽略终端挂断信号 `SIGHUP`。管理进程被强杀后，仍在运行的工作进程会根据已落盘的固定测试、摸高轮次和终态更新 `merged_metrics.csv`。下次启动遇到旧活动记录且确认可安全解除隔离时，也会尝试恢复旧批次汇总。
+
+在原压测机上使用新版本入口，传入保留原始证据的旧批次目录。兼容 `v2026.12.17`，无需模型、配置文件或 Docker。
+
+```bash
+bash run_benchmark.sh --rebuild-metrics "/path/to/outputs/default/批次号"
+```
+
+请把整个路径替换为实际批次目录。命令只重建顶层 CSV，并将行数和文件摘要写入 `metrics_recovery.json`。它不会发请求、补跑未完成轮次、改变批次结论或释放资源锁。原管理进程仍存活时会拒绝操作。旧版工作进程若仍在运行，待新数据落盘后可再次执行。详见[恢复条件与限制](automation/README.md#恢复批次汇总)。
+
 ## 验证范围
+
+v2026.12.24 在 Linux/aarch64 上使用隔离的模拟负载，验证终端关闭、管理进程强杀、两任务同时恢复及下次启动重建。历史全程和稳态数据回放覆盖固定结果、摸高轮次和终态，恢复后的标准 75 列 CSV 与正常汇总逐字节一致。另对一个旧版批次做了只读恢复核对。本轮未向模型发送压测请求。
 
 v2026.12.17 通过 92 项本地回归。开发期间在专用服务运行 19 个任务，覆盖全量与稳态、均值及四种分位、独立容差、复测、缓存与故障处理。输入目标为 256 或 512 token，输出目标为 16 token，实测配置并发最高为 4。主测共 492 条请求，其中两条失败由测试代理主动注入。汇总表 46 行、75 列，25 个有效测量窗口的时间戳复算与原生结果一致。
 

@@ -33,6 +33,8 @@ from urllib.parse import urlsplit
 from aisbench_batch_results import prepare_task_outputs, publish_batch, save_effective_config
 from aisbench_logging import AsyncConsoleMirror, BatchLog, LogWriteError, REDACTOR, private_binary, validate_output_path
 from aisbench_configuration import PUBLIC_ENV_NAMES as CONFIG_PUBLIC_ENV_NAMES
+from aisbench_recovery import (RECOVERY_ERRORS, process_identity, rebuild_metrics,
+                               recovery_task, run_rebuild)
 
 
 TOOL_PARAMETERS = frozenset(CONFIG_PUBLIC_ENV_NAMES) | frozenset({
@@ -44,7 +46,7 @@ INTERNAL_PARAMETERS = frozenset({
     "AISBENCH_MANAGED_WORKER", "AISBENCH_PREFLIGHT_REPORT",
     "AISBENCH_RUNTIME_REPORT", "AISBENCH_RUN_TAG",
     "AISBENCH_BATCH_ID", "AISBENCH_TASK_NAME", "AISBENCH_TASK_LOG",
-    "AISBENCH_EVENTS_PATH",
+    "AISBENCH_EVENTS_PATH", "AISBENCH_MANAGER_PID",
 })
 _STOP_REQUESTED = 0
 _PRINT_LOCK = threading.Lock()
@@ -314,42 +316,6 @@ def service_authority(api_url: str, host: str, port: str) -> tuple[str, str]:
 
 def timestamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
-
-
-def process_identity(pid: int) -> dict[str, Any]:
-    """PID plus kernel start identity; a reused PID is never the old owner."""
-    identity = {"pid": pid, "start_identity": "", "boot_id": ""}
-    if os.name == "posix":
-        try:
-            raw = Path("/proc/{}/stat".format(pid)).read_text(encoding="utf-8")
-            fields = raw.rsplit(")", 1)[1].split()
-            if fields[0] == "Z":
-                return identity
-            identity["start_identity"] = fields[19]
-            identity["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        except (OSError, IndexError):
-            pass
-    elif os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if handle:
-            try:
-                exit_code = wintypes.DWORD()
-                if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != 259:
-                    return identity
-                times = [wintypes.FILETIME() for _ in range(4)]
-                if kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
-                    identity["start_identity"] = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-            finally:
-                kernel.CloseHandle(handle)
-    return identity
 
 
 def _signal_request(signum: int, _frame: Any) -> None:
@@ -741,10 +707,11 @@ class ResourceLocks:
             observations = state.setdefault("recovery_observations", {})
             observations[record["run_id"]] = {"reason": reason, "container_id": identifier,
                                              "runtime_path": record["runtime_path"]}
-            # Preserve original finish time (normally empty), raw logs and CSVs.
+            # Preserve original finish time, raw logs and task measurements.
             atomic_json(batch, state)
 
     def _check_active(self, jobs: list[Job]) -> None:
+        recovered = set()
         for path in self.directory.glob("*.active.json"):
             if path.is_symlink():
                 raise RunError("发现无法确认的活动记录，保留资源隔离")
@@ -793,6 +760,16 @@ class ResourceLocks:
             self._mark_interrupted(record, reason, identifier)
             if not safe:
                 raise RunError(message)
+            previous = Path(record["batch_path"])
+            if previous not in recovered:
+                recovered.add(previous)
+                try:
+                    count = rebuild_metrics(previous, expected_owner=owner)
+                except RECOVERY_ERRORS as error:
+                    emit_global("manager", f"旧批次汇总恢复失败 ({type(error).__name__})，"
+                                f"请核对原始结果后使用 --rebuild-metrics {previous}", level="WARNING")
+                else:
+                    emit_global("manager", f"旧批次已恢复 {count} 行到 {previous / 'merged_metrics.csv'}")
             path.unlink()
             self._sync_directory()
             emit_global("manager", "旧批次管理进程已中断；根据可信完成记录或原固定ID停止证据解除对应隔离")
@@ -1791,12 +1768,15 @@ def _supervise(script: Path, arguments: list[str], batch_path: Path, batch_id: s
                     save_effective_config(task_path, job.metadata, job.environment, job.config_sha256)
                 emit_global("parallel", f"共 {len(jobs)} 组独立服务并行压测，共享宿主机客户端资源")
             try:
-                batch_state.update(state="running", updated_at=timestamp())
+                # Freeze all identities before even the first worker can outlive us.
+                for job in jobs:
+                    job.run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:12]
+                batch_state.update(state="running", updated_at=timestamp(),
+                                   recovery_tasks=[recovery_task(job.status()) for job in jobs])
                 atomic_json(batch_path / "batch_state.json", batch_state)
                 for job in jobs:
                     if _STOP_REQUESTED:
                         raise RunError("启动已取消")
-                    job.run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:12]
                     validate_output_path(job.metadata["host_output_dir"], _NATIVE_ROOTS)
                     log_directory = validate_output_path(
                         Path(job.metadata["host_output_dir"]) / ".launcher" / job.run_id,
@@ -1814,6 +1794,7 @@ def _supervise(script: Path, arguments: list[str], batch_path: Path, batch_id: s
                     job.diagnostic_paths.update(stdout=str(log_directory / "stdout.raw.log"),
                                                 stderr=str(log_directory / "stderr.raw.log"))
                     worker_environment = {**job.environment, "AISBENCH_MANAGED_WORKER": "1",
+                                          "AISBENCH_MANAGER_PID": str(os.getpid()),
                                           "AISBENCH_RUN_TAG": job.run_id,
                                           "AISBENCH_RUNTIME_REPORT": str(job.runtime_path),
                                           "AISBENCH_BATCH_ID": batch_id, "AISBENCH_TASK_NAME": job.alias,
@@ -2153,10 +2134,14 @@ def main(argv: list[str] | None = None) -> int:
     if not arguments:
         emit_global("manager", "缺少 run_benchmark.sh 路径")
         return 1
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, _signal_request)
     try:
         script = Path(arguments.pop(0)).resolve()
+        if "--rebuild-metrics" in arguments:
+            return run_rebuild(arguments)
         return supervise(script, arguments)
     except (RunError, OSError) as error:
         emit_global("manager", f"ERROR: {error}")

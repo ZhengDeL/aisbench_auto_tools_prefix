@@ -20,6 +20,7 @@ import uuid
 from aisbench_configuration import (PEAK_NEW_DEFAULTS, PEAK_SLA_COLUMNS, build_plan, effective_environment,
                                     effective_limit, read_scenarios)
 from aisbench_logging import REDACTOR, timestamp, validate_output_path, private_binary
+from aisbench_recovery import OrphanPublisher
 from aisbench_result_adapter import (CANONICAL_COLUMNS, NATIVE_SLA_COLUMNS, SUMMARY_COLUMNS, selected_measurement,
                                      validate_peak_percentile_selection)
 from aisbench_artifact_archive import write_archive_manifest, path_is_relative_to
@@ -288,6 +289,10 @@ class Worker:
         self.managed = all(os.environ.get(name) for name in (
             'AISBENCH_BATCH_ID', 'AISBENCH_TASK_NAME', 'AISBENCH_RUNTIME_REPORT'))
         self.rows, self.scopes = [], []
+        self.publisher = None
+        if self.managed and os.environ.get('AISBENCH_MANAGER_PID'):
+            batch = RELEASE_ROOT / 'outputs' / 'default' / os.environ['AISBENCH_BATCH_ID']
+            self.publisher = OrphanPublisher(batch, self.result, int(os.environ['AISBENCH_MANAGER_PID']))
         self.task_log = Path(os.environ.get('AISBENCH_TASK_LOG') or self.result / 'execution.log')
         validate_output_path(self.task_log, [RELEASE_ROOT / 'aisbench_auto_tools_prefix', values['TOOLS_HOST_DIR']])
         self.human = private_binary(self.task_log, NATIVE_ROOTS)
@@ -301,6 +306,8 @@ class Worker:
         self.save_rows()
 
     def runtime(self, complete: bool, exit_code=None, logging_error=''):
+        if exit_code is not None and getattr(self, 'publisher', None) and self.rows:
+            self.publisher.refresh(final=True)
         target = os.environ.get('AISBENCH_RUNTIME_REPORT')
         if target:
             payload = dict(container_id=self.container_id, container_name=self.values['CONTAINER_NAME'],
@@ -577,6 +584,8 @@ class Worker:
             reported_console_failures = set()
             try:
                 while True:
+                    if getattr(self, 'publisher', None) and self.rows:
+                        self.publisher.check_parent()
                     for channel in mirror.disabled - reported_console_failures:
                         self.log('console_mirror_degraded',
                                  f'{channel}终端连接不可用；原始输出继续独立写盘，压测不依赖终端连接',
@@ -627,6 +636,8 @@ class Worker:
         os.replace(temporary, path)
         atomic_json(self.result / 'result_scopes.json', dict(schema_version=1, rows=self.scopes,
             output_root=str(self.output), csv_sha256=hashlib.sha256(content).hexdigest()))
+        if getattr(self, 'publisher', None) and self.rows:
+            self.publisher.refresh()
 
     def append_row(self, scene, raw, status, *, evaluation_file='', scope=None, **metadata):
         # Canonical values describe the selected measurement, never the scene plan.

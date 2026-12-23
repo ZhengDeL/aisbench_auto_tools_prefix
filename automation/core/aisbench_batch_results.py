@@ -66,6 +66,12 @@ def csv_bytes(columns: list[str], rows: list[dict[str, Any]]) -> bytes:
     return handle.getvalue().encode('utf-8')
 
 
+def merged_csv_bytes(rows):
+    standard = IDENTITY_COLUMNS + METRIC_COLUMNS + DISTRIBUTION_COLUMNS
+    additional = sorted({column for row in rows for column in row}.difference(standard))
+    return csv_bytes(standard + additional, rows)
+
+
 def redacted(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: ('[redacted]' if _SECRET_KEYS.fullmatch(str(key)) else redacted(item))
@@ -138,9 +144,17 @@ def metric_rows(content: bytes, accuracy_rows: set[int] | None = None, rejected=
     return rows
 
 
-def verified_partial_rows(rows, index, result_dir, output, rejected):
+def accuracy_ordinals(index):
+    return {ordinal for ordinal, entry in (index or {}).items()
+            if entry.get('test_accuracy') or entry.get('accuracy')
+            or isinstance(entry.get('scope'), dict) and
+            entry['scope'].get('test_accuracy', entry['scope'].get('accuracy', False))}
+
+
+def verified_partial_rows(rows, index, result_dir, output, rejected, *, verified_manifests=None):
     """Keep independently verified records, including completed peak rounds."""
-    verified_manifests = set()
+    if verified_manifests is None:
+        verified_manifests = set()
     for ordinal, row in enumerate(rows):
         if row is None:
             continue
@@ -353,10 +367,7 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                 if content is None:
                     content = source.read_bytes()
                 stage = 'numeric_schema'
-                accuracy_rows = {ordinal for ordinal, entry in (index or {}).items()
-                                 if entry.get('test_accuracy') or entry.get('accuracy')
-                                 or isinstance(entry.get('scope'), dict) and
-                                 entry['scope'].get('test_accuracy', entry['scope'].get('accuracy', False))}
+                accuracy_rows = accuracy_ordinals(index)
                 rejected = {}
                 partial_scoped = partial and index is not None
                 rows = metric_rows(content, accuracy_rows, rejected if index is not None and (partial or not terminal) else None)
@@ -447,9 +458,7 @@ def publish_batch(batch_path: Path, batch_id: str, statuses: list[dict[str, Any]
                     status['results_log_error'] = 'log_artifacts_invalid'
                     errors.append(str(status.get('task', label)) + ': log_artifacts_invalid')
         published.append(status)
-    standard_columns = IDENTITY_COLUMNS + METRIC_COLUMNS + DISTRIBUTION_COLUMNS
-    additional_columns = sorted({column for row in merged for column in row}.difference(standard_columns))
-    metrics = csv_bytes(standard_columns + additional_columns, merged)
+    metrics = merged_csv_bytes(merged)
     signature_data = {
         'batch_id': batch_id, 'final': final, 'tasks': stable_status(published),
         'artifact_errors': errors,
